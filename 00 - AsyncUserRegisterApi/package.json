@@ -6,7 +6,8 @@
     "deploy": "serverless deploy",
     "remove": "serverless remove",
     "test": "chmod +x test-api.sh && ./test-api.sh",
-    "build": "tsc"
+    "build": "tsc",
+    "load-test": "chmod +x load-test.sh && ./load-test.sh"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.450.0",
