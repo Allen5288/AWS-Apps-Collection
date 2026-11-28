@@ -769,8 +769,102 @@ the flood is not.
 - [ ] 429 returns the one error shape (`RATE_LIMITED` + `Retry-After`)
 - [ ] 4XX-rate alarm created, wired to the SNS topic, tested with a burst (101 calls in a minute on a Free key → the 101st gets 429)
 - [ ] Dashboard's fifth widget added (4XX rate + request count)
+## 🧾 2026-11-29 — A load test that proves the throttle: burst the Free tier, watch the 429s
+
+The 28 Nov section set the limits and the checklist ended with
+"tested with a burst (101 calls in a minute on a Free key → the
+101st gets 429)". A limit nobody has watched fire is a guess, so
+today the test exists: `load-test.sh` in this folder, bash + curl
+like `test-api.sh`, no new dependencies. It runs three phases
+against any stage the caller points it at, and exits 0 only when
+every assertion holds.
+
+### The three phases
+
+| Phase | What it does | What it asserts |
+|---|---|---|
+| A — below the limit | 10 requests on the Standard key (100 req/s, burst 200), ~5/s | All 202 — traffic under the limit is never throttled |
+| B — over the limit | 40 concurrent requests on the Free key (10 req/s, burst 20) | At least one 202 (the burst allowance lets some through) **and** at least one 429, and every 429 carries a `Retry-After` header |
+| C — idempotency under load | Same `Idempotency-Key` twice, then `GET /user/{email}` | Both 202, the same `registration_id` both times, and the GET returns that same id — one user, not two |
+
+Phase B deliberately asserts "at least one of each", not an exact
+split. The throttle is a token bucket: it refills at 10/s while
+the burst is still arriving, so whether 40 concurrent requests
+come back as 20×202 + 20×429 or 32×202 + 8×429 depends on
+millisecond timing (the stub run below got the second split).
+An exact count would make the test flaky; the property that
+matters — the bucket fills, and the requests past it are refused
+with a retry time — is stable either way.
+
+### Running it
+
+```bash
+# Against a deployed stage (real API keys required):
+API_BASE_URL=https://<api-id>.execute-api.<region>.amazonaws.com/<stage>/api/v1 \
+FREE_API_KEY=<free-plan-key> STANDARD_API_KEY=<standard-plan-key> \
+./load-test.sh
+
+# Locally, against the stub (proves the script, not the throttle):
+python3 load-test-stub.py --port 8765 &
+API_BASE_URL=http://localhost:8765/api/v1 \
+FREE_API_KEY=free-test-key STANDARD_API_KEY=standard-test-key \
+./load-test.sh
+```
+
+`load-test-stub.py` is a Python-stdlib server that imitates only
+what the test depends on: the same token buckets (Free 10 req/s
+burst 20, Standard 100 req/s burst 200), 429 + `Retry-After` when
+a bucket is empty, 403 for an unknown key, and the 21 Nov
+idempotency rule (same key → same 202, same `registration_id`,
+one stored user). It exists so the script can be run and debugged
+with no AWS at all. **It proves the script. It does not prove the
+real throttle** — that needs the same script against a deployed
+stage, which is the open item below.
+
+The run costs real requests against a deployed stage — 40 burst
+calls plus a dozen more, all inside the Free/Standard plans, so a
+few cents at most. The registrations it creates are test users in
+the dev stage; use `loadtest-*@example.com` addresses so they are
+recognisable and deletable.
+
+### Results — local stub run, 29 Nov 2026
+
+Ran against `load-test-stub.py` on localhost (exit 0, ~11 s):
+
+| Phase | Result |
+|---|---|
+| A — below the limit | 10/10 × 202 |
+| B — burst on Free key | 32 × 202, 8 × 429, all 8 with `Retry-After` |
+| C — idempotency | 202 / 202, same `registration_id` both times, `GET /user` returned that id |
+
+The script also fails loudly without keys (usage message, exit 2)
+instead of hammering an endpoint anonymously.
+
+### Still to do: the deployed run
+
+The deployed stage in `test-api.sh`
+(`https://czicg2e1el.execute-api.us-east-1.amazonaws.com/dev`)
+did **not** answer on 29 Nov: TLS connects, then the server
+closes the connection with an empty reply (curl exit 52, twice,
+same result for a GET and a POST). So the numbers above are from
+the stub, not the stage, and the 28 Nov checklist item — a burst
+of 101 calls on a Free key, the 101st getting 429 — is still open
+for the deployed API. Before running the deployed test:
+
+- [ ] Confirm the stage is reachable (a plain `GET
+      /api/v1/user/<known-email>` returns 200 or 404, not an
+      empty reply) — if the dev stage was removed, point
+      `API_BASE_URL` at the current stage instead
+- [ ] Issue a Free-plan key and a Standard-plan key, and export
+      them as `FREE_API_KEY` / `STANDARD_API_KEY` — never commit
+      them
+- [ ] Run `./load-test.sh`, paste the summary table into this
+      section, and check the DLQ afterwards: a burst that was
+      throttled at the edge should leave **zero** DLQ entries,
+      because the refused requests never entered the queue
 
 ### What I will add next in this file
 
-- A load test that proves the throttle: burst the Free tier past its limit, confirm 429 + `Retry-After`, confirm no duplicate users (same `Idempotency-Key`) and no DLQ entries from the burst.
-- Then WAF in front of API Gateway, for the traffic throttling cannot judge (bad IPs, known bot patterns) — throttling limits volume, WAF judges intent.
+- WAF in front of API Gateway, for the traffic throttling cannot
+  judge (bad IPs, known bot patterns) — throttling limits volume,
+  WAF judges intent.
