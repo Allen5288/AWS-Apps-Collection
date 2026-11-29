@@ -863,8 +863,106 @@ for the deployed API. Before running the deployed test:
       throttled at the edge should leave **zero** DLQ entries,
       because the refused requests never entered the queue
 
+
+
+## 2026-11-30 — WAF in front of API Gateway: throttling limits volume, WAF judges intent
+
+Throttling (27–29 Nov) answers "how many requests may this client
+make". It cannot answer "should this request be here at all". A
+bot hammering the register endpoint with stolen credentials at
+exactly 100 requests a minute is inside the Free-tier limit and
+still an attack. A scanner probing `/admin`, `/.env` and
+`/wp-login.php` against an API that has none of those paths is
+cheap per request and still noise the pipeline should never see.
+That is the gap WAF closes: throttling judges volume, WAF judges
+intent.
+
+### What WAF sees that throttling cannot
+
+- **Known bad patterns.** The AWS managed rule groups cover the
+  common cases without writing a rule from scratch: `AWSManagedRulesCommonRuleSet`
+  (SQL injection and cross-site scripting patterns in the body and
+  query string), `AWSManagedRulesKnownBadInputsRuleSet` (requests
+  that are never legitimate — log4j-style payloads, known scanner
+  signatures), and `AWSManagedRulesAmazonIpReputationList` (source
+  IPs known to be bots and scanners). For a registration API the
+  first and third do the most work; the SQLi rules matter because
+  the register handler writes user input into DynamoDB, and a
+  payload that looks like an injection attempt should be refused
+  at the edge, not validated by the handler.
+- **Geography and rate, together.** A rate-based rule (the WAF
+  version of throttling) can say "more than 2,000 requests from
+  one IP in 5 minutes is a block", which catches a distributed
+  burst that per-key throttling misses — the burst is spread
+  across many fake API keys, but it still comes from few IPs.
+  And a geo rule can say "this API serves Australian users; a
+  register request from a country the business does not serve is
+  worth a closer look" — as a count-and-alert first, not a block,
+  until the traffic is understood.
+- **Bot patterns.** Repeated identical register attempts with
+  rotating emails, requests with no `User-Agent`, or a
+  `User-Agent` that claims to be a browser but never requests
+  anything else — WAF rules can match on headers and body size
+  and count them, which is the evidence for deciding whether a
+  new rule is needed.
+
+### Where it sits, and what it costs
+
+WAF attaches to the API Gateway stage — one web ACL, associated
+with the stage, evaluated before the request reaches the
+throttling and usage-plan checks. The order matters: a request
+WAF blocks never consumes a token from the client's usage plan,
+and never reaches the Lambda, so a blocked attack costs nothing
+downstream. The pricing is a flat $5/month per web ACL plus $1
+per million requests inspected — at the demo volume this is
+$5/month, and the per-request charge is the rounding error. The
+honest comparison is against the 29 Nov load-test numbers: the
+throttle proves the API survives a burst; WAF proves the API does
+not have to.
+
+### Deploy it in count mode first
+
+The rule that has bitten every team that turned WAF on in block
+mode on day one is the false positive: a legitimate registration
+whose name contains a string the SQLi rule dislikes, or a mobile
+network whose IPs sit on a reputation list. So the rollout is:
+
+1. **Associate the web ACL in count mode.** Every managed rule
+   group counts matches instead of blocking. Run it for a week
+   against real traffic.
+2. **Read the sampled requests.** WAF logs the requests that
+   matched, with the rule that matched and the part of the
+   request that triggered it. A match on a real registration is
+   a rule to tune (an exclusion for that field), not a user to
+   block.
+3. **Switch the rules that never matched a real user to block,
+   one at a time.** The reputation list and the known-bad-inputs
+   group go first — they have the lowest false-positive rate.
+   The SQLi rules go last, after the exclusions are in.
+4. **Alarm on blocks, not on counts.** A CloudWatch alarm on
+   `BlockedRequests` (the metric WAF publishes per web ACL) at
+   a threshold the week's count-mode data justifies — a sudden
+   spike is the attack, and the alarm is how the team hears
+   about it before the users do.
+
+### What WAF does not do
+
+- **It does not replace validation.** A request that passes WAF
+  is still untrusted input: the handler still validates the
+  email, the phone, and the idempotency key exactly as before.
+  WAF catches patterns; validation catches meaning.
+- **It does not replace auth.** The Cognito + JWT section (25 Nov)
+  decides who the caller is; WAF decides whether the request
+  looks like an attack. A perfectly formed request from an
+  attacker with a valid token passes WAF and is stopped by auth
+  and authorisation, in that order.
+- **It does not make the API private.** The register endpoint is
+  public by design — anyone may register. WAF makes the public
+  endpoint defensible; it does not change who may use it.
+
 ### What I will add next in this file
 
-- WAF in front of API Gateway, for the traffic throttling cannot
-  judge (bad IPs, known bot patterns) — throttling limits volume,
-  WAF judges intent.
+- WAF logging and a rate-based rule for bursts: turn on logging
+  to S3 / CloudWatch, and add the IP-based rate rule once the
+  count-mode week shows what normal looks like — then the case
+  is ready for its ship checklist.
