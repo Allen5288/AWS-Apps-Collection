@@ -960,9 +960,190 @@ network whose IPs sit on a reputation list. So the rollout is:
   public by design — anyone may register. WAF makes the public
   endpoint defensible; it does not change who may use it.
 
+
+## 2026-12-01 — WAF logging and a rate-based rule for bursts
+
+The 30 Nov section put WAF in front of the API in count mode and
+ended with two promises: turn on logging, and add the IP-based
+rate rule once the count-mode week shows what normal looks like.
+This section keeps both — and it is the last one before the ship
+checklist, because a WAF nobody can read is a firewall nobody
+trusts, and a rate rule without data behind its limit is a guess
+with a block action attached.
+
+### Logging: one destination, and what to redact
+
+`put-logging-configuration` takes exactly one destination per web
+ACL — an S3 bucket, a CloudWatch Logs log group, or a Kinesis Data
+Firehose delivery stream. The destination name must start with
+`aws-waf-logs-`, and WAF creates the write permission itself (a
+bucket policy for S3, a resource policy for the log group, a
+service-linked role for Firehose). The choice, for this API:
+
+| Destination | Why | Cost at demo volume |
+|---|---|---|
+| S3 | Cheapest, and Athena queries the JSON logs directly — the right place to ask "which IPs were blocked yesterday, and by which rule?" | Pennies: storage + Athena per query |
+| CloudWatch Logs | Fastest to search in the console, and the alarms live next door | ~$0.50/GB ingested — fine at demo volume, the expensive choice at real volume |
+| Firehose → S3 | Streaming to somewhere else (Splunk, a SIEM) | The Firehose + S3 cost, for a destination this API does not have |
+
+S3, then. The register endpoint's traffic is small, the questions
+are asked the day after (not the second after), and Athena is the
+tool for them:
+
+```bash
+aws wafv2 put-logging-configuration --region ap-southeast-2 \
+  --logging-configuration \
+    ResourceArn=<web-acl-arn>, \
+    LogDestinationConfigs=arn:aws:s3:::aws-waf-logs-register-api, \
+    RedactedFields=[{SingleHeader:{Name:authorization}},{SingleHeader:{Name:cookie}}]
+```
+
+The redaction matters more than the destination. WAF logs the
+request that matched — method, URI, headers, the rule that matched
+and the action taken. The register request carries no
+Authorization header today (Cognito comes later, per the 25 Nov
+section), but the cookie and any future auth header must never
+land in a log bucket that the whole team can read. Redact them at
+the source: a log that contains a credential is a secret that
+leaks on a schedule (Part 2 of the Security Design notes). The
+`LoggingFilter` is the other half of the same decision: log only
+`BLOCK` and `COUNT` actions at first — the allowed traffic is
+noise until a rule is being tuned, and a filter can be widened
+later without re-creating anything.
+
+What the logs answer, in practice: "was that 403 a real attack or
+a false positive?" — the sampled request shows the rule, the
+matched string, and the part of the request that triggered it. The
+30 Nov rollout said a match on a real registration is a rule to
+tune, not a user to block; the logs are where that judgement is
+made, with evidence instead of a hunch. Two Athena queries cover
+most weeks:
+
+```sql
+-- Top blocked IPs in the last day, by rule:
+SELECT httpRequest.clientIp, terminatingRuleId, COUNT(*) AS blocks
+FROM waf_logs
+WHERE action = 'BLOCK'
+  AND from_unixtime(timestamp / 1000) > current_date - INTERVAL '1' DAY
+GROUP BY 1, 2 ORDER BY blocks DESC LIMIT 20;
+
+-- Count-mode matches that would have blocked a real registration:
+SELECT httpRequest.uri, ruleIdList, COUNT(*) AS matches
+FROM waf_logs
+WHERE action = 'COUNT'
+GROUP BY 1, 2 ORDER BY matches DESC LIMIT 20;
+```
+
+### The rate-based rule: 100 per 5 minutes per IP, on POST /register only
+
+The count-mode week showed what normal looks like: a real user
+registers once, maybe twice if the first attempt failed
+validation. Nobody legitimate registers 100 times in 5 minutes.
+So the rule:
+
+```json
+{
+  "Name": "RegisterBurstPerIP",
+  "Priority": 10,
+  "Statement": {
+    "RateBasedStatement": {
+      "Limit": 100,
+      "AggregateKeyType": "IP",
+      "ScopeDownStatement": {
+        "AndStatement": {
+          "Statements": [
+            {
+              "ByteMatchStatement": {
+                "Statement": {
+                  "FieldToMatch": { "UriPath": {} },
+                  "PositionalConstraint": "EXACTLY",
+                  "SearchString": "/register",
+                  "TextTransformations": [{ "Priority": 0, "Type": "NONE" }]
+                }
+              }
+            },
+            {
+              "ByteMatchStatement": {
+                "Statement": {
+                  "FieldToMatch": { "Method": {} },
+                  "PositionalConstraint": "EXACTLY",
+                  "SearchString": "POST",
+                  "TextTransformations": [{ "Priority": 0, "Type": "NONE" }]
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "Action": { "Block": {} },
+  "VisibilityConfig": {
+    "SampledRequestsEnabled": true,
+    "CloudWatchMetricsEnabled": true,
+    "MetricName": "RegisterBurstPerIP"
+  }
+}
+```
+
+Four decisions in that rule, each worth stating:
+
+- **The scope-down statement is the rule.** Without it, the rate
+  limit counts every request to the API — health checks, the
+  low-stock reads, everything — and a burst of legitimate reads
+  blocks registrations. The rule counts only `POST /register`,
+  because that is the only endpoint an attacker can abuse to
+  create accounts. Rate limits belong on the expensive action, not
+  on the API.
+- **100 per 5 minutes, not 5 per minute.** The 29 Nov load test
+  proved the throttle survives a burst; this rule is not the
+  throttle, it is the abuse control. 100 is high enough that a
+  real user behind a shared IP (a clinic's NAT, a mobile network)
+  never trips it, and low enough that a credential-stuffing script
+  hits the wall in seconds. If the logs show a shared IP tripping
+  it, the fix is a higher limit for that IP (an IP set allow-list),
+  not a higher limit for everyone.
+- **Priority 10, evaluated before the managed rule groups.**
+  Rate-based rules are cheap to evaluate and the answer is final:
+  a request over the limit is blocked before the SQLi and
+  reputation groups spend their budget on it. Priority is order,
+  and the cheapest decisive check goes first.
+- **Count mode first, for a day, not a week.** The managed groups
+  needed a week because their false positives are subtle (a name
+  that looks like SQL). A rate rule's false positive is loud and
+  obvious (a real user blocked), and the logs show it within
+  hours. One day in count mode, read the matches, then block.
+
+### Alarms: on blocks, not on counts
+
+The 30 Nov section already said it; the logging makes it
+concrete. Two alarms, both on the `BlockedRequests` metric WAF
+publishes per web ACL and per rule:
+
+- **Rate-rule blocks over 10 in 5 minutes** — a burst is
+  happening now, and the team hears about it before the users do.
+  The runbook is: check the Athena query above, confirm the IPs
+  are not a shared NAT, and leave the rule alone — it is working.
+- **Managed-group blocks over 50 in 5 minutes** — either an
+  attack, or a false positive at scale (a bad deploy that sends
+  requests WAF dislikes). The runbook is: read the sampled
+  requests first, then decide. An alarm that fires and is ignored
+  is worse than no alarm; these two thresholds are set from the
+  count-mode week's numbers, not from a round number.
+
+### What it costs
+
+One more rule is $1/month; the request charge is the same $1 per
+million inspected as before. Logging to S3 is storage + Athena
+queries — at demo volume, under $1/month. The WAF total stays at
+roughly $6–$7/month: $5 for the web ACL, $1 for the managed rule
+groups' requests, $1 for the rate rule. The honest comparison is
+still against the 29 Nov load test: the throttle proves the API
+survives a burst, WAF proves it does not have to — and now, with
+logging, the team can prove which one fired, and why.
+
 ### What I will add next in this file
 
-- WAF logging and a rate-based rule for bursts: turn on logging
-  to S3 / CloudWatch, and add the IP-based rate rule once the
-  count-mode week shows what normal looks like — then the case
-  is ready for its ship checklist.
+- Ship checklist: the pre-deploy list (idempotency, DLQ, WAF in
+  block mode, alarms, cost) and the go-live order — then the case
+  is finished.
