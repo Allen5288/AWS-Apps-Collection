@@ -1142,8 +1142,105 @@ still against the 29 Nov load test: the throttle proves the API
 survives a burst, WAF proves it does not have to — and now, with
 logging, the team can prove which one fired, and why.
 
+## Ship checklist — the last section before this API is done (2026-12-02)
+
+Everything before this section built the pipeline piece by piece:
+the async flow, idempotency, the DLQ, Cognito auth, CloudWatch
+dashboards, end-to-end latency, WAF in front, WAF logging and the
+rate rule. A pipeline with all of those and no ship checklist is a
+demo that happens to be deployed. This is the checklist the API
+has to pass before it takes real signups — each item names what
+"done" looks like, so the check is a fact, not a feeling.
+
+### 1. The safety nets are live, not just written down
+
+- **Idempotency is enforced by the write, not by the code path.**
+  The conditional DynamoDB write is the guard; a retry after a
+  network cut creates no second user. Prove it: send the same
+  idempotency key twice, count the users. The answer must be one.
+- **The DLQ has an alarm that someone reads.** MaxReceiveCount 3,
+  visibility timeout at least 6× the Lambda timeout, and an alarm
+  on DLQ depth that pages a human — a DLQ nobody watches is a
+  place where signups go to die quietly.
+- **WAF is in block mode — after a count-mode soak, not before.**
+  The managed rules and the rate rule (100 per 5 minutes per IP
+  on POST /register) ran in count mode first, and the logs were
+  read: no legitimate signup was counted. Only then does block
+  mode switch on. A WAF flipped straight to block is how a real
+  customer gets a 403 on launch day.
+- **Alarms exist for the four questions the dashboard answers.**
+  Registration rate, end-to-end p95 latency (alarm at 60 s over
+  5 minutes), error rate, DLQ depth. An alarm with no runbook
+  entry is a noise machine: each alarm links to the runbook
+  section that says what to do first.
+
+### 2. The failure drills have been run, once, for real
+
+- **Kill the consumer.** Stop the processing Lambda and send a
+  registration. The user still gets a 202, the message waits in
+  the queue, and when the consumer returns the user becomes
+  active. If any of those three is false, the async contract is
+  broken and the API is not shippable.
+- **Poison the queue.** Send a message the consumer cannot
+  process. It retries 3 times, lands in the DLQ, and the alarm
+  fires. The user who sent it gets no 500 — they got their 202
+  long before the poison existed.
+- **Lose the region's AZ.** The design is multi-AZ by default
+  (Lambda, SQS, DynamoDB); the drill is to confirm it, not to
+  assume it — check the deployment actually spans AZs, and that
+  no single-AZ resource (a NAT gateway, a single-subnet function)
+  crept in.
+- **Rotate a secret.** The Cognito keys and any API keys rotate
+  without a deploy. If rotation needs a code change, the secret
+  is in the wrong place.
+
+### 3. Cost and limits, checked against real numbers
+
+- **The monthly bill is known before the first real user.**
+  Lambda + SQS + DynamoDB + WAF + CloudWatch at the expected
+  volume, from the cost notes in each section — not a guess, a
+  sum. The WAF section's $5 a month plus $1 per million requests
+  is the floor, not the total.
+- **Every limit has headroom.** Lambda concurrency, SQS queue
+  depth, DynamoDB write capacity, API Gateway throttling — each
+  one checked against 10× the expected launch volume. The first
+  limit a launch hits is never the one anyone predicted, so the
+  check is "10× headroom", not "it fits".
+- **Log retention is set, not default.** CloudWatch Logs keep
+  what the latency section needs (correlation-id joins) for as
+  long as the team debugs with them, then expire. Logs kept
+  forever are a bill; logs kept for a day are a mystery.
+
+### 4. The boring parts: runbook, rollback, and the page
+
+- **Runbook, one page.** "User reports signup never completes":
+  check the DLQ, check the consumer errors, check the
+  correlation id in CloudWatch Logs Insights. "Signups spike":
+  check the WAF rate rule, check the dashboard. The runbook is
+  written for the person on call at 2 am, not the person who
+  built the system.
+- **Rollback is a deploy, not a hope.** The previous version is
+  one deployment away, and the rollback has been done once in a
+  non-production environment. A rollback nobody has practised is
+  a plan, not a capability.
+- **The launch is a decision, recorded.** One line in the README
+  (or the ADR file): the date, the volume it was launched at, and
+  the numbers it was launched with. The next person to touch this
+  API should not have to guess whether it is live.
+
+### What "finished" means for this case
+
+The case is finished when this checklist is checked against a
+deployed stack, not when it is written. The remaining work is
+small and concrete: deploy notes (the commands, in order), then
+the first real traffic numbers — registration rate, p95 latency,
+cost per signup — measured against the numbers this README
+predicted. If the measured numbers match the predicted ones, the
+case closes. If they do not, the section that was wrong gets
+corrected, and that correction is the most valuable commit in the
+case.
+
 ### What I will add next in this file
 
-- Ship checklist: the pre-deploy list (idempotency, DLQ, WAF in
-  block mode, alarms, cost) and the go-live order — then the case
-  is finished.
+- Deploy notes + first real traffic numbers, then the case is
+  finished.
