@@ -1240,7 +1240,94 @@ case closes. If they do not, the section that was wrong gets
 corrected, and that correction is the most valuable commit in the
 case.
 
+## Deploy notes + first real traffic numbers (2026-12-03)
+
+### Deploy order — Cognito → DynamoDB → Lambda → SQS → API Gateway → WAF
+
+The order is dependency order, not alphabetical. Each step only
+works if the one before it exists:
+
+1. **Cognito User Pool first.** The API's authorizer references
+   the pool; deploying the API before the pool exists means the
+   authorizer points at nothing. Create the pool, note the pool id
+   and app client id, and confirm the sign-up flow works in the
+   hosted UI before anything else depends on it.
+2. **DynamoDB tables next** (users, boards, messages). The
+   processing Lambda writes here; the tables must exist before any
+   message can be processed. On-demand billing at launch —
+   provisioned capacity is a guess until the first traffic numbers
+   exist, and the 21 Nov section's idempotency write is a
+   conditional write, which on-demand handles without capacity
+   planning.
+3. **Lambda functions** (register handler, processing consumer,
+   board/message handlers, WebSocket notification Lambda). Deploy
+   the code, then check the environment variables in the console
+   (table names, queue URLs, Cognito pool id) — a function deployed
+   with the wrong table name fails at runtime, not at deploy time.
+4. **SQS queues (+ DLQ, maxReceiveCount 3) and SNS topics.** The
+   consumer subscribes to the queue; the queue must exist before
+   the subscription. The DLQ and its redrive policy go on from day
+   one — adding them after the first poison message is too late.
+5. **API Gateway.** HTTP API in front of the Lambdas, routes
+   `/api/v1/register` and the rest, Cognito authorizer attached,
+   throttling and usage plans from the 28 Nov section. Deploy the
+   stage, then call it from outside the AWS console at least once:
+   a deploy that only works from inside the account is not a
+   deploy.
+6. **WAF last.** The web ACL (managed rule groups + the rate rule,
+   100 per 5 minutes per IP on POST /register only) attaches to
+   the API Gateway stage. Deploy it in count mode first, even on
+   launch day — the 1 Dec section's rule. Read the matches for a
+   day, then flip to block. A WAF flipped straight to block on
+   launch day is how a real customer gets a 403.
+
+Deploy command, per the Setup section at the top of this file:
+`npm run deploy` (Serverless Framework). After deploy, update
+`.env` with the API URLs from the output, then run `test-api.sh`
+against the deployed stage with real API keys — the 29 Nov load
+test's deployed run is still to do, and this is the moment to do
+it: the throttle has only ever been proven against the local stub.
+
+### Pre-launch smoke tests — every one must pass before real signups
+
+- Register a user → 202, then `GET /api/v1/user/{email}` shows
+  the user active within seconds.
+- Same idempotency key twice → one user in DynamoDB.
+- Kill the consumer → registration still returns 202, the message
+  waits in the queue, and the user becomes active when the
+  consumer returns.
+- Poison message → 3 retries, lands in the DLQ, the alarm fires,
+  and the user who sent it still got their 202.
+- WAF: 101 `POST /register` from one IP in 5 minutes → the 101st
+  is blocked (403), and a legitimate signup from another IP is
+  unaffected.
+- Throttle: burst the free tier → 429s with Retry-After, no 500s.
+- Dashboard: all four questions answerable, and every alarm links
+  to its runbook entry.
+
+### First real traffic — what to capture, and what triggers a revisit
+
+Capture for the first 7 days, then weekly. No number below is a
+measurement — the table is the capture template, to be filled in
+from a real deployment:
+
+| Number | Where it comes from | Revisit threshold |
+|---|---|---|
+| Registrations / day (and boards / day, messages / day) | CloudWatch dashboard, registration rate | — (this is the volume every cost and limit number hangs off; re-check the 10× headroom in the ship checklist against it) |
+| p95 end-to-end latency (register → user active) | The log-based metric from the 27 Nov section | Over 60 s sustained for 5 minutes — the alarm already fires; the revisit is the processing Lambda (cold starts? DynamoDB throttling? SQS visibility timeout too short?) |
+| DLQ depth | CloudWatch alarm on DLQ depth | Above 0 — stop, read the message, fix the cause, redrive manually. Never auto-redrive. Any message in the DLQ is an incident, not a statistic |
+| WAF blocks, by rule (rate rule vs managed groups) | WAF logging to S3, read with the Athena queries from the 1 Dec section | Rate-rule blocks over 10 in 5 minutes from one IP that turns out to be a shared NAT → raise that IP's limit with an IP set allow-list, not the global limit. A rising managed-group count with no attack is a false positive to fix |
+| Cost / day, split by service, and cost per signup | Cost Explorer (total cost ÷ registrations) | Cost per signup 2× the predicted number → re-read the cost sections; the most likely culprits are CloudWatch Logs retention left at Never Expire, or WAF logging to S3 plus Athena queries |
+| Throttle 429 rate | API Gateway metrics, 429s per 1,000 requests | Rising on legitimate traffic → the usage plan is too tight, not that users are misbehaving |
+| 500s on POST /register | CloudWatch Logs / dashboard error rate | Any 500 is a launch-stopper: the async contract says a registration never 500s after the 202, so a 500 means the validation or the enqueue path is broken |
+
+If the measured numbers match the predicted ones, the case closes
+and the measured numbers are written into the table above. If they
+do not, the section that was wrong gets corrected — and that
+correction is the most valuable commit in the case, per the
+"What 'finished' means" section above.
+
 ### What I will add next in this file
 
-- Deploy notes + first real traffic numbers, then the case is
-  finished.
+- First real traffic numbers, measured against the table above —
+  then the case is finished.
