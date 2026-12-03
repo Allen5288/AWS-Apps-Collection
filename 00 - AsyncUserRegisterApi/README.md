@@ -1326,8 +1326,135 @@ and the measured numbers are written into the table above. If they
 do not, the section that was wrong gets corrected — and that
 correction is the most valuable commit in the case, per the
 "What 'finished' means" section above.
+## Launch decision + retrospective — case finished (2026-12-04)
 
-### What I will add next in this file
+### The decision, recorded
 
-- First real traffic numbers, measured against the table above —
-  then the case is finished.
+**Approved for deployment. Not launched.** The case closes as a
+complete, deployable design — not as a live service. The 2 Dec
+section defined "finished" as the checklist checked against a
+deployed stack, and that check has not happened: the deployed
+stage did not answer on 29 Nov (TLS connects, then an empty
+reply, curl exit 52 — see the 29 Nov section), so there is no
+deployed run, no smoke-test pass, and no production traffic to
+measure against. Nothing below invents those numbers; the capture
+table from 3 Dec stays empty until a real deploy fills it.
+
+What "approved for deployment" means, concretely:
+
+1. **Deploy** in the 3 Dec order (Cognito → DynamoDB → Lambda →
+   SQS → API Gateway → WAF in count mode), then run the
+   pre-launch smoke tests from the same section. Every one must
+   pass before real signups.
+2. **Run the deployed load test** that has been open since 29
+   Nov: confirm the stage is reachable first (a plain GET that
+   returns 200 or 404, not an empty reply), issue Free and
+   Standard keys, run `./load-test.sh`, and check the DLQ
+   afterwards — a burst throttled at the edge should leave zero
+   DLQ entries.
+3. **Capture 7 days of traffic** in the 3 Dec table, then judge
+   the launch on the measured numbers against the revisit
+   thresholds already in that table. If they match the predictions
+   below, the launch stands. If they do not, the section that was
+   wrong gets corrected — and that correction is the most valuable
+   commit in the case, per the 2 Dec section.
+
+Until step 1 happens, this API takes no real signups, and no
+number in this file is a production measurement.
+
+### Measured vs assumed — what each number in this file actually is
+
+| Number | Where it came from | Status |
+|---|---|---|
+| Throttle burst: 32 × 202, 8 × 429, all with `Retry-After` | 29 Nov load test | Measured — against the local stub, not the deployed stage |
+| Idempotency: same key twice → one user, same `registration_id` | 29 Nov load test, phase C | Measured — against the local stub |
+| p50 ~2 s, p95 ~8 s end-to-end | 27 Nov section, "expected shape" | Assumed — a worked example, not a measurement. No production registration has ever been timed |
+| p95 alarm at 60 s over 5 min | 27 Nov section | A threshold chosen from the assumed shape. The first real p95 is the number that validates or moves it |
+| Throttle tiers: Free 10 req/s burst 20 / 1,000 per day; Standard 100 / 200 / 100k per month; Premium 500 / 1,000 / 1M per month | 28 Nov section | Design decisions, untested at volume |
+| WAF ~$6–7/month; observability under $5/month; Cognito ~$0.04 per 10,000 registrations | List prices summed in each section | Predicted bill, not a bill. Cost per signup is total cost ÷ registrations — and registrations are still zero |
+| 10× headroom on every limit | 2 Dec ship checklist | Checked against *expected* launch volume — which is itself a guess until the first 7 days of traffic exist |
+| Failure drills (kill the consumer, poison the queue, lose an AZ, rotate a secret) | 2 Dec ship checklist | Written, never run. A drill nobody has run is a plan, not a capability |
+
+The honest summary: the safety *mechanisms* are designed and the
+*procedures* are written, but the only numbers ever measured came
+from a localhost stub. That is a normal place for a case to end —
+the design is the deliverable — but it is not a launch, and this
+file must not be read as one.
+
+### Retrospective — what held up, what changed
+
+- **Idempotency enforced by the write, not the code path.** The
+  earliest decision (21 Nov) and still the most important one:
+  the conditional DynamoDB write is the guard, so a retry after a
+  network cut creates no second user. Every later section leans
+  on it — the load test's phase C, the poison-queue drill, the
+  "one user" smoke test. If one idea from this case survives into
+  the next, it is this one.
+- **Count mode first, every time.** Stated for the managed WAF
+  rules (a week) and again for the rate rule (a day), and it is
+  the same rule in both places: a control that can block a real
+  user is observed before it is enforced. The rate rule's soak is
+  shorter because its false positive is loud (a blocked user),
+  not because it is safer.
+- **Rate limits belong on the expensive action.** The WAF rate
+  rule counts only `POST /register` because that is the only
+  endpoint an attacker can abuse to create accounts; the API
+  Gateway tiers limit volume per client. Two different controls,
+  two different questions — throttling answers "how many",
+  WAF answers "with what intent". The 29 Nov stub run proved the
+  throttle; the WAF half is still unproven against real traffic.
+- **Alarms on blocks, not on counts.** The WAF section's rule
+  survived into the ship checklist unchanged: an alarm that fires
+  and is ignored is worse than no alarm, so each alarm names its
+  runbook entry and its threshold came from count-mode numbers,
+  not a round number.
+- **The scope narrowed, correctly.** The API has boards and
+  messages endpoints, but this case's depth is on the register
+  flow — the async contract, the queue, the DLQ, the auth, the
+  edge controls. Boards and messages ride the same pipeline and
+  inherit the same protections, but they were never load-tested
+  or drilled the way register was. The next case should not
+  assume they are covered because register is.
+- **What changed most across the case:** the definition of done.
+  On 21 Nov "done" was a working flow; by 2 Dec it was a
+  checklist with drills, a runbook, a rollback, and a recorded
+  launch decision. The checklist is the case's real output — the
+  code sections are the evidence for it.
+
+### What the next case should reuse
+
+- The async shape: 202 at the edge, queue in the middle, worker
+  at the end — and the contract that makes it honest (the user
+  gets 202 before the work exists, so a failure downstream is
+  never a 500 to the user).
+- Idempotency by the write, DLQ with an alarm a human reads,
+  visibility timeout at least 6× the consumer timeout.
+- The dashboard's four questions (rate, latency, errors, DLQ
+  depth) as the starting point for any new pipeline's dashboard.
+- The ship-checklist shape: safety nets live, drills run once
+  for real, cost and limits against 10× headroom, runbook +
+  rollback + recorded decision. Copy the shape, rewrite the
+  specifics.
+- The capture table with revisit thresholds: a table that says
+  *where* each number comes from and *when* it triggers a
+  revisit is worth more than a dashboard nobody reads.
+- Count-mode-first for any control that can block a real user.
+
+### Open follow-ups (not this case's work)
+
+- Deploy + smoke tests + the deployed load-test run (open since
+  29 Nov — the dev stage was unreachable).
+- Run the four failure drills for real, on the deployed stack.
+- Fill the 3 Dec capture table with 7 days of real traffic, then
+  judge the launch on it.
+- Boards and messages deserve their own depth pass if they ever
+  take real traffic — they were not load-tested here.
+
+**Case finished:** async registration, idempotency, DLQ, Cognito
+auth, dashboards, end-to-end latency, throttling, WAF + logging,
+ship checklist, deploy notes, and this launch decision. The next
+case in this repo starts fresh — a suggestion is the
+`01 - SocialPostAppSampleStructure - S3Lambda` folder, or a new
+async case on the same checklist shape. The first real traffic
+numbers, when they exist, go in the 3 Dec capture table — that
+table is the case's epilogue, and it stays empty until then.
