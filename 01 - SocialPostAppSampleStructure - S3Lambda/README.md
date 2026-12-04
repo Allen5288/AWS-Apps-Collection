@@ -6,6 +6,7 @@ A Node.js social media application built with Express.js, featuring user authent
 
 - 🔐 User authentication with JWT
 - 📝 Create, read, update, delete posts
+- 🖼️ S3 image uploads for posts — presigned URLs + upload rules (new, 2026-12-05)
 - 🛡️ Security middleware (Helmet, CORS, Rate Limiting)
 - 📊 Request logging with Morgan and Winston
 - ✅ Input validation with Joi
@@ -55,7 +56,12 @@ PORT=3000
 MONGODB_URI=mongodb://localhost:27017/socialpostapp
 JWT_SECRET=your-super-secret-jwt-key
 JWT_EXPIRES_IN=7d
+S3_UPLOADS_BUCKET=your-uploads-bucket-name
+AWS_REGION=ap-southeast-2
+AWS_ACCESS_KEY_ID=your-access-key-id
 ```
+
+`S3_UPLOADS_BUCKET` is only needed for the image-upload endpoint; the rest of the app runs without it. The upload endpoint returns a 500 with a plain message when the bucket is not set, rather than failing silently.
 
 ## Scripts
 
@@ -114,6 +120,42 @@ npm run serverless:remove
 - `PUT /api/posts/:id` - Update post (auth required)
 - `DELETE /api/posts/:id` - Delete post (auth required)
 
+### Post images (new, 2026-12-05)
+
+- `POST /v1/posts/:id/images/upload-url` - Get a presigned S3 POST form for uploading one image to a post (auth required, post owner only)
+
+Request body:
+
+```json
+{ "contentType": "image/jpeg", "fileSizeBytes": 204800 }
+```
+
+Response (200):
+
+```json
+{
+  "success": true,
+  "data": {
+    "url": "https://<bucket>.s3.ap-southeast-2.amazonaws.com/",
+    "fields": {
+      "key": "posts/<userId>/<uuid>.jpg",
+      "Content-Type": "image/jpeg",
+      "Policy": "<base64 policy>",
+      "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+      "X-Amz-Credential": "<access key id>/20261205/ap-southeast-2/s3/aws4_request",
+      "X-Amz-Date": "20261205T070000Z"
+    },
+    "key": "posts/<userId>/<uuid>.jpg",
+    "expiresAt": "2026-12-05T07:15:00.000Z",
+    "signed": false
+  }
+}
+```
+
+The browser then posts the file straight to `url` with `fields` as the form fields — the file never passes through the API. Upload rules: JPEG, PNG or WebP only, max 5 MB, form expires after 15 minutes. Errors: 401 without a token, 403 when the post belongs to someone else, 404 for an unknown post, 400 for a bad content type or oversized file, 500 when `S3_UPLOADS_BUCKET` is not configured.
+
+**Honest limit:** `signed` is `false` on Day 1 — the form has no `X-Amz-Signature` yet, because the SigV4 signing step is a seam that needs the AWS SDK (`@aws-sdk/s3-presigned-post`), which this repo does not install yet. S3 rejects an unsigned POST, so no real upload has been attempted and no bucket has been created. Day 2 wires the signer; until then the endpoint returns the validated form shape, not a working upload.
+
 ### Users
 
 - `GET /api/users/profile` - Get user profile (auth required)
@@ -127,7 +169,7 @@ src/
 ├── middleware/         # Custom middleware
 ├── models/            # Mongoose models
 ├── routes/            # Express routes
-├── services/          # Business logic
+├── services/          # Business logic (imageUpload.js — S3 upload forms)
 ├── utils/             # Utility functions
 ├── config/            # Configuration files
 └── index.js           # Application entry point
@@ -142,6 +184,9 @@ src/
 | `MONGODB_URI` | MongoDB connection string | mongodb://localhost:27017/socialpostapp |
 | `JWT_SECRET` | JWT signing secret | - |
 | `JWT_EXPIRES_IN` | JWT expiration time | 7d |
+| `S3_UPLOADS_BUCKET` | S3 bucket for post images | - (endpoint returns 500 without it) |
+| `AWS_REGION` | AWS region for the uploads bucket | ap-southeast-2 |
+| `AWS_ACCESS_KEY_ID` | Access key id for the presigned credential scope | - (field omitted without it) |
 
 ## Security Features
 
@@ -151,6 +196,7 @@ src/
 - CORS protection
 - Security headers with Helmet
 - Input validation and sanitization
+- Image uploads: only the post owner can request an upload form; the S3 policy itself caps the file at 5 MB and pins the exact key, content type and bucket, so a tampered form is rejected by S3, not just by the API
 
 ## Testing
 
@@ -160,6 +206,8 @@ The application includes comprehensive test suites:
 - Integration tests for API endpoints
 - Test database isolation with @shelf/jest-mongodb
 - Coverage reporting
+
+The image-upload tests (`tests/imageUpload.test.js`, 16 tests) are pure: the service functions and the route handler are tested with a mocked Post model, so they need no database, no network and no AWS credentials. The repo jest preset still starts its in-memory Mongo for the suite, so run them with the same env the other tests need.
 
 ## Deployment
 
@@ -194,6 +242,18 @@ For traditional hosting platforms:
 1. Set environment variables
 2. Ensure MongoDB connection
 3. Run `npm start` or use PM2 for production
+
+## S3 image uploads — build plan (new case, 1 of 5)
+
+Day 1 (done 2026-12-05): presigned URLs + upload rules — `src/services/imageUpload.js` (pure policy/key/form builder, no AWS SDK), `src/routes/imageUpload.routes.js` (`POST /v1/posts/:id/images/upload-url`, owner-only), 16 tests. The form is unsigned until the signer is wired — see the honest limit above.
+
+Day 2: wire the SigV4 signer with `@aws-sdk/s3-presigned-post` and prove a real upload to a test bucket with the returned form.
+
+Day 3: attach the uploaded image to the post — store the S3 key on the Post model, return the image URL when a post is read, list a post's images.
+
+Day 4: cleanup + delete — deleting a post deletes its images from S3, and a scheduled sweep removes orphaned keys (uploaded but never attached).
+
+Day 5: deploy notes + cost — the uploads bucket and IAM policy in `serverless.yml`, least-privilege permissions for the Lambda role, and the real cost of storage + requests at small scale.
 
 ## Contributing
 
