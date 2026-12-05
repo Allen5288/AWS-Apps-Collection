@@ -4,7 +4,15 @@
 // image for a post straight to S3, without the file passing through
 // the API. The caller posts the file to the returned `url` with the
 // returned `fields` (see src/services/imageUpload.js for the form
-// shape and the unsigned-signature seam).
+// shape).
+//
+// The form is now signed: the route passes the SigV4 signer from
+// src/services/signer.js into buildUpload whenever
+// AWS_SECRET_ACCESS_KEY is set, so the response carries
+// X-Amz-Signature and `signed: true`. Without the secret the form
+// is returned unsigned (`signed: false`, no signature field) —
+// the honest state, not a silent failure. In Lambda the secret
+// comes from the execution role's environment, never from the repo.
 //
 // Auth: the JWT guard, same as the other post writes — no token is
 // a 401. Only the post's owner can add images to it (403 for anyone
@@ -23,6 +31,7 @@ const {
   buildUpload,
   validateUploadRequest,
 } = require('../services/imageUpload');
+const { createSignerFromEnv } = require('../services/signer');
 
 const createImageUploadUrl = async (req, res, next) => {
   try {
@@ -42,6 +51,10 @@ const createImageUploadUrl = async (req, res, next) => {
       res.status(500).json({ error: 'S3_UPLOADS_BUCKET is not configured' });
       return;
     }
+    // The signer is wired here: when AWS_SECRET_ACCESS_KEY is set,
+    // buildUpload signs the form (signed: true); otherwise it is
+    // left out and the form comes back unsigned (signed: false).
+    const signer = createSignerFromEnv();
     const upload = buildUpload({
       bucket,
       region: process.env.AWS_REGION || 'ap-southeast-2',
@@ -49,6 +62,7 @@ const createImageUploadUrl = async (req, res, next) => {
       userId: req.user._id,
       contentType,
       fileSizeBytes,
+      ...(signer ? { signer } : {}),
     });
     res.status(200).json({
       success: true,
