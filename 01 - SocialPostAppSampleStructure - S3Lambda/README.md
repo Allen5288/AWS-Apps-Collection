@@ -6,7 +6,7 @@ A Node.js social media application built with Express.js, featuring user authent
 
 - 🔐 User authentication with JWT
 - 📝 Create, read, update, delete posts
-- 🖼️ S3 image uploads for posts — presigned URLs + upload rules (new, 2026-12-05)
+- 🖼️ S3 image uploads for posts — presigned URLs + upload rules, SigV4-signed when configured (new, 2026-12-05)
 - 🛡️ Security middleware (Helmet, CORS, Rate Limiting)
 - 📊 Request logging with Morgan and Winston
 - ✅ Input validation with Joi
@@ -59,9 +59,10 @@ JWT_EXPIRES_IN=7d
 S3_UPLOADS_BUCKET=your-uploads-bucket-name
 AWS_REGION=ap-southeast-2
 AWS_ACCESS_KEY_ID=your-access-key-id
+AWS_SECRET_ACCESS_KEY=your-secret-access-key
 ```
 
-`S3_UPLOADS_BUCKET` is only needed for the image-upload endpoint; the rest of the app runs without it. The upload endpoint returns a 500 with a plain message when the bucket is not set, rather than failing silently.
+`S3_UPLOADS_BUCKET` is only needed for the image-upload endpoint; the rest of the app runs without it. The upload endpoint returns a 500 with a plain message when the bucket is not set, rather than failing silently. `AWS_SECRET_ACCESS_KEY` is only needed to sign the upload form — without it the form is returned unsigned (`signed: false`). Never commit either key to the repo; in Lambda they come from the execution role's environment.
 
 ## Scripts
 
@@ -130,7 +131,7 @@ Request body:
 { "contentType": "image/jpeg", "fileSizeBytes": 204800 }
 ```
 
-Response (200):
+Response (200) when `AWS_SECRET_ACCESS_KEY` is set:
 
 ```json
 {
@@ -143,18 +144,21 @@ Response (200):
       "Policy": "<base64 policy>",
       "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
       "X-Amz-Credential": "<access key id>/20261205/ap-southeast-2/s3/aws4_request",
-      "X-Amz-Date": "20261205T070000Z"
+      "X-Amz-Date": "20261205T070000Z",
+      "X-Amz-Signature": "<64-char hex SigV4 signature>"
     },
     "key": "posts/<userId>/<uuid>.jpg",
     "expiresAt": "2026-12-05T07:15:00.000Z",
-    "signed": false
+    "signed": true
   }
 }
 ```
 
+Without `AWS_SECRET_ACCESS_KEY` the response is the same except there is no `X-Amz-Signature` field and `signed` is `false`.
+
 The browser then posts the file straight to `url` with `fields` as the form fields — the file never passes through the API. Upload rules: JPEG, PNG or WebP only, max 5 MB, form expires after 15 minutes. Errors: 401 without a token, 403 when the post belongs to someone else, 404 for an unknown post, 400 for a bad content type or oversized file, 500 when `S3_UPLOADS_BUCKET` is not configured.
 
-**Honest limit:** `signed` is `false` on Day 1 — the form has no `X-Amz-Signature` yet, because the SigV4 signing step is a seam that needs the AWS SDK (`@aws-sdk/s3-presigned-post`), which this repo does not install yet. S3 rejects an unsigned POST, so no real upload has been attempted and no bucket has been created. Day 2 wires the signer; until then the endpoint returns the validated form shape, not a working upload.
+**Honest limit:** the form is now signed (`signed: true`, with a real `X-Amz-Signature`) whenever `AWS_SECRET_ACCESS_KEY` is set — the signer is `src/services/signer.js`, a node:crypto-only SigV4 HMAC chain with no new dependency, and its output was cross-checked against botocore's `generate_presigned_post` with the AWS docs' fake credentials: identical signatures for the same policy. But no real S3 upload has been attempted and no bucket has been created in this environment — there are no real AWS credentials here — so the end-to-end upload against real S3 is still unproven. That is Day 2's remaining gap, not a claim.
 
 ### Users
 
@@ -169,7 +173,7 @@ src/
 ├── middleware/         # Custom middleware
 ├── models/            # Mongoose models
 ├── routes/            # Express routes
-├── services/          # Business logic (imageUpload.js — S3 upload forms)
+├── services/          # Business logic (imageUpload.js — S3 upload forms; signer.js — SigV4 signing)
 ├── utils/             # Utility functions
 ├── config/            # Configuration files
 └── index.js           # Application entry point
@@ -187,6 +191,7 @@ src/
 | `S3_UPLOADS_BUCKET` | S3 bucket for post images | - (endpoint returns 500 without it) |
 | `AWS_REGION` | AWS region for the uploads bucket | ap-southeast-2 |
 | `AWS_ACCESS_KEY_ID` | Access key id for the presigned credential scope | - (field omitted without it) |
+| `AWS_SECRET_ACCESS_KEY` | Secret key that signs the upload form (never commit it; in Lambda it comes from the execution role) | - (form returned unsigned without it) |
 
 ## Security Features
 
@@ -196,7 +201,7 @@ src/
 - CORS protection
 - Security headers with Helmet
 - Input validation and sanitization
-- Image uploads: only the post owner can request an upload form; the S3 policy itself caps the file at 5 MB and pins the exact key, content type and bucket, so a tampered form is rejected by S3, not just by the API
+- Image uploads: only the post owner can request an upload form; the S3 policy itself caps the file at 5 MB and pins the exact key, content type and bucket, so a tampered form is rejected by S3, not just by the API; the secret key is never logged, never returned in a response, and never stored in the repo
 
 ## Testing
 
@@ -207,7 +212,7 @@ The application includes comprehensive test suites:
 - Test database isolation with @shelf/jest-mongodb
 - Coverage reporting
 
-The image-upload tests (`tests/imageUpload.test.js`, 16 tests) are pure: the service functions and the route handler are tested with a mocked Post model, so they need no database, no network and no AWS credentials. The repo jest preset still starts its in-memory Mongo for the suite, so run them with the same env the other tests need.
+The image-upload tests (`tests/imageUpload.test.js`, 25 tests) are pure: the service functions and the route handler are tested with a mocked Post model, so they need no database, no network and no AWS credentials. The repo jest preset still starts its in-memory Mongo for the suite, so run them with the same env the other tests need.
 
 ## Deployment
 
@@ -243,11 +248,11 @@ For traditional hosting platforms:
 2. Ensure MongoDB connection
 3. Run `npm start` or use PM2 for production
 
-## S3 image uploads — build plan (new case, 1 of 5)
+## S3 image uploads — build plan (new case, 2 of 5)
 
 Day 1 (done 2026-12-05): presigned URLs + upload rules — `src/services/imageUpload.js` (pure policy/key/form builder, no AWS SDK), `src/routes/imageUpload.routes.js` (`POST /v1/posts/:id/images/upload-url`, owner-only), 16 tests. The form is unsigned until the signer is wired — see the honest limit above.
 
-Day 2: wire the SigV4 signer with `@aws-sdk/s3-presigned-post` and prove a real upload to a test bucket with the returned form.
+Day 2 (done 2026-12-06): wire the SigV4 signer — `src/services/signer.js` (new, node:crypto only, no new dependency and no AWS SDK, despite the original plan naming `@aws-sdk/s3-presigned-post`; the HMAC chain is short enough to own directly and it keeps the repo dependency-free), the route now passes `createSignerFromEnv()` into `buildUpload`, 9 new tests (25 total). The signature was cross-checked against botocore's `generate_presigned_post` with the AWS docs' fake credentials — botocore, a from-scratch Python hashlib chain, and `signer.js` all produced the identical signature for the same policy. Still unproven: a real upload to a real bucket (no real credentials in this environment).
 
 Day 3: attach the uploaded image to the post — store the S3 key on the Post model, return the image URL when a post is read, list a post's images.
 
