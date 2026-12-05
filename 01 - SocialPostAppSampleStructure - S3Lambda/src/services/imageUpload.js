@@ -11,16 +11,16 @@
 // no AWS SDK to do that. Everything here is testable without a
 // database, a network call, or an AWS account.
 //
-// What it does NOT do (the seam, see buildUpload): the SigV4
-// signature. The real signature is an HMAC chain over the policy
-// with the account's secret key, and it belongs to the AWS SDK
-// (@aws-sdk/s3-presigned-post) at deploy time — this repo does not
-// install the SDK yet, so buildUpload returns the complete form
-// with `signed: false` and no X-Amz-Signature field, and the route
-// returns it as-is. The form is not usable for a real upload until
-// a signer is passed in (Day 2 wires it). Do not mistake the
-// unsigned form for a working upload: S3 rejects a POST with no
-// signature.
+// The SigV4 signature (the seam, see buildUpload) is now wired:
+// src/services/signer.js implements the HMAC chain with node:crypto
+// only — no AWS SDK, no new dependency — and
+// src/routes/imageUpload.routes.js passes its signer into
+// buildUpload when AWS_SECRET_ACCESS_KEY is set, so the form comes
+// back with `signed: true` and an X-Amz-Signature field. Without a
+// signer the form is still returned unsigned: `signed: false`, no
+// X-Amz-Signature field, and S3 will reject the POST — which is
+// the honest state, not a silent failure. This module never sees
+// the secret: the signer owns it.
 //
 // Upload rules, enforced here and nowhere else:
 // - Only JPEG, PNG and WebP (content type decides the extension).
@@ -152,10 +152,11 @@ function formatAmzDate(date) {
 //     tests can pin the key.
 //   signer — THE SEAM. An optional function
 //     (policyBase64, { scope, region, date }) => signature string.
-//     Pass the AWS SDK's signer at deploy time (Day 2). Without
-//     one the form is returned unsigned: `signed: false`, no
-//     X-Amz-Signature field, and S3 will reject the POST — which is
-//     the honest state, not a silent failure.
+//     Pass the signer from src/services/signer.js (Day 2 wires it
+//     in the route). Without one the form is returned unsigned:
+//     `signed: false`, no X-Amz-Signature field, and S3 will
+//     reject the POST — which is the honest state, not a silent
+//     failure.
 function buildUpload({
   bucket,
   region = DEFAULT_REGION,
@@ -205,9 +206,9 @@ function buildUpload({
 
   let signed = false;
   if (typeof signer === 'function') {
-    // The SDK signs the base64 policy with the secret key and
-    // returns the hex signature. This module never sees the
-    // secret — the signer owns it.
+    // The signer (src/services/signer.js) signs the base64 policy
+    // with the secret key and returns the hex signature. This
+    // module never sees the secret — the signer owns it.
     fields['X-Amz-Signature'] = signer(policyBase64, { scope, region, date });
     signed = true;
   }
