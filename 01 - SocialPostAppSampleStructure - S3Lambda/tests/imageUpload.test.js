@@ -1,5 +1,5 @@
-// imageUpload.test.js — S3 image uploads, Day 1 (presigned URLs +
-// upload rules). Run: npm test -- tests/imageUpload.test.js
+// imageUpload.test.js — S3 image uploads, Day 2 (SigV4 signer
+// wired). Run: npm test -- tests/imageUpload.test.js
 //
 // These tests are pure: the service functions need no database, no
 // network and no AWS credentials, and the route handler is called
@@ -8,12 +8,22 @@
 // its in-memory Mongo for the suite's beforeAll, so run this file
 // with the same env the other tests need (JWT_SECRET and
 // DB_CONNECTION_STRING); the tests themselves never use it.
+//
+// The signer tests use a fake secret (wJalrXUtnFEMI/K7MDENG/...
+// is the AWS docs example key, not a real credential) and check
+// the signature shape, determinism and secret/policy sensitivity.
+// The botocore cross-check in the Day 2 notes (README) is what
+// proves the value matches AWS's own signer for the same inputs.
 const {
   MAX_FILE_SIZE_BYTES,
   validateUploadRequest,
   buildObjectKey,
   buildUpload,
 } = require('../src/services/imageUpload');
+const {
+  signPolicy,
+  createSignerFromEnv,
+} = require('../src/services/signer');
 const {
   createImageUploadUrl,
 } = require('../src/routes/imageUpload.routes');
@@ -37,6 +47,20 @@ const UPLOAD = {
   fileSizeBytes: 1024 * 1024,
   now: FIXED_NOW,
   randomId: '11111111-2222-3333-4444-555555555555',
+};
+
+// Fake credentials from the AWS SigV4 docs — not real, used only
+// so the signer tests (and the botocore cross-check) have a fixed
+// secret to sign with.
+const FAKE_SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+const SIGNER_INPUT = {
+  secretAccessKey: FAKE_SECRET,
+  region: 'ap-southeast-2',
+  date: '20261205T070000Z',
+  scope: '20261205/ap-southeast-2/s3/aws4_request',
+  policyBase64: Buffer.from(
+    JSON.stringify({ expiration: '2026-12-05T07:15:00.000Z', conditions: [] })
+  ).toString('base64'),
 };
 
 function mockRes() {
@@ -160,6 +184,15 @@ describe('buildUpload', () => {
     );
   });
 
+  it('signs the form with the real signer and a 64-hex signature', () => {
+    const signer = createSignerFromEnv({
+      AWS_SECRET_ACCESS_KEY: FAKE_SECRET,
+    });
+    const upload = buildUpload({ ...UPLOAD, signer });
+    expect(upload.signed).toBe(true);
+    expect(upload.fields['X-Amz-Signature']).toMatch(/^[0-9a-f]{64}$/);
+  });
+
   it('throws for an invalid upload instead of building a form', () => {
     expect(() =>
       buildUpload({ ...UPLOAD, contentType: 'image/gif' })
@@ -167,6 +200,73 @@ describe('buildUpload', () => {
     expect(() => buildUpload({ ...UPLOAD, bucket: '' })).toThrow(
       /bucket is required/
     );
+  });
+});
+
+describe('signPolicy', () => {
+  it('returns a 64-char lowercase hex signature', () => {
+    const signature = signPolicy(SIGNER_INPUT);
+    expect(signature).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('is deterministic for the same inputs', () => {
+    expect(signPolicy(SIGNER_INPUT)).toBe(signPolicy(SIGNER_INPUT));
+  });
+
+  it('changes with a different secret', () => {
+    const other = signPolicy({
+      ...SIGNER_INPUT,
+      secretAccessKey: 'a-different-fake-secret-key',
+    });
+    expect(other).not.toBe(signPolicy(SIGNER_INPUT));
+  });
+
+  it('changes with a different policy', () => {
+    const other = signPolicy({
+      ...SIGNER_INPUT,
+      policyBase64: Buffer.from(
+        JSON.stringify({
+          expiration: '2026-12-05T08:15:00.000Z',
+          conditions: [],
+        })
+      ).toString('base64'),
+    });
+    expect(other).not.toBe(signPolicy(SIGNER_INPUT));
+  });
+
+  it('throws without a secret, policy, region, date or scope', () => {
+    expect(() => signPolicy({ ...SIGNER_INPUT, secretAccessKey: '' })).toThrow(
+      /secretAccessKey is required/
+    );
+    expect(() => signPolicy({ ...SIGNER_INPUT, policyBase64: '' })).toThrow(
+      /policyBase64 is required/
+    );
+    expect(() => signPolicy({ ...SIGNER_INPUT, region: '' })).toThrow(
+      /region is required/
+    );
+    expect(() => signPolicy({ ...SIGNER_INPUT, date: 'not-a-date' })).toThrow(
+      /X-Amz-Date stamp/
+    );
+  });
+});
+
+describe('createSignerFromEnv', () => {
+  it('returns null without AWS_SECRET_ACCESS_KEY', () => {
+    expect(createSignerFromEnv({})).toBeNull();
+    expect(createSignerFromEnv({ AWS_SECRET_ACCESS_KEY: '' })).toBeNull();
+  });
+
+  it('returns a working signer with AWS_SECRET_ACCESS_KEY set', () => {
+    const signer = createSignerFromEnv({
+      AWS_SECRET_ACCESS_KEY: FAKE_SECRET,
+    });
+    expect(typeof signer).toBe('function');
+    const signature = signer(SIGNER_INPUT.policyBase64, {
+      scope: SIGNER_INPUT.scope,
+      region: SIGNER_INPUT.region,
+      date: SIGNER_INPUT.date,
+    });
+    expect(signature).toBe(signPolicy(SIGNER_INPUT));
   });
 });
 
@@ -178,11 +278,17 @@ describe('POST /v1/posts/:id/images/upload-url handler', () => {
     jest.clearAllMocks();
     process.env.S3_UPLOADS_BUCKET = 'socialpost-uploads-test';
     process.env.AWS_REGION = 'ap-southeast-2';
+    // The unsigned test below must not pick up a secret leaked
+    // from the environment running the suite.
+    delete process.env.AWS_SECRET_ACCESS_KEY;
+    delete process.env.AWS_ACCESS_KEY_ID;
   });
 
   afterEach(() => {
     delete process.env.S3_UPLOADS_BUCKET;
     delete process.env.AWS_REGION;
+    delete process.env.AWS_SECRET_ACCESS_KEY;
+    delete process.env.AWS_ACCESS_KEY_ID;
   });
 
   function callHandler({ post, userId, body }) {
@@ -211,6 +317,30 @@ describe('POST /v1/posts/:id/images/upload-url handler', () => {
     expect(data.url).toContain('socialpost-uploads-test');
     expect(data.key).toContain(`posts/${ownerId}/`);
     expect(data.signed).toBe(false);
+  });
+
+  it('returns a signed form when AWS_SECRET_ACCESS_KEY is set', async () => {
+    process.env.AWS_SECRET_ACCESS_KEY = FAKE_SECRET;
+    process.env.AWS_ACCESS_KEY_ID = 'AKIDEXAMPLE';
+    const post = { user: { toString: () => ownerId } };
+    const { res, next, promise } = callHandler({
+      post,
+      userId: ownerId,
+      body: { contentType: 'image/jpeg', fileSizeBytes: 2048 },
+    });
+    await promise;
+    expect(next).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(200);
+    const data = res.json.mock.calls[0][0].data;
+    expect(data.signed).toBe(true);
+    expect(data.fields['X-Amz-Signature']).toMatch(/^[0-9a-f]{64}$/);
+    expect(data.fields['X-Amz-Credential']).toMatch(
+      /^AKIDEXAMPLE\/\d{8}\/ap-southeast-2\/s3\/aws4_request$/
+    );
+    // The credential scope's date stamp is the X-Amz-Date's date.
+    expect(data.fields['X-Amz-Credential']).toContain(
+      data.fields['X-Amz-Date'].slice(0, 8)
+    );
   });
 
   it('passes a missing post to the 404 handler', async () => {
