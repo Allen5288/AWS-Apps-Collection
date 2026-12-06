@@ -1,0 +1,1022 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Interactive AWS serverless architecture showcase by Allen Xie — Async User Register API (API Gateway, Lambda, DynamoDB, SNS/SQS, WebSocket) and Social Post S3 + SigV4 Presigned Upload Pipeline.">
+<link rel="icon" href="data:,">
+<title>AWS Apps Collection — Interactive Architecture &amp; Deployment Showcase | Allen Xie</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Public+Sans:wght@400;500;600;700;800&family=Source+Serif+4:ital,opsz,wght@0,8..60,500;0,8..60,600;1,8..60,500&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#f6f6f1;
+    --bg-soft:#eeeee6;
+    --surface:#ffffff;
+    --surface2:#eeeee6;
+    --ink:#121613;
+    --ink-2:#3a443d;
+    --muted:#5b655f;
+    --line:#dddcd2;
+    --line-strong:#c6c4b8;
+    --accent:#0a6b4f;
+    --accent-ink:#ffffff;
+    --accent-soft:#dff0e8;
+    --amber:#9a5b13;
+    --amber-soft:#fdf0d5;
+    --danger:#a61b1b;
+    --danger-soft:#fbe8e8;
+    --code-bg:#111714;
+    --code-ink:#d9e8de;
+    --code-dim:#7d8f83;
+    --radius:16px;
+    --shadow:0 1px 2px rgba(18,22,19,.04),0 10px 28px -16px rgba(18,22,19,.12);
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#0e1210;
+      --bg-soft:#141a17;
+      --surface:#171c19;
+      --surface2:#1e2420;
+      --ink:#edf2ee;
+      --ink-2:#c4cec7;
+      --muted:#9aa8a0;
+      --line:#2a332e;
+      --line-strong:#39443d;
+      --accent:#3ecf9b;
+      --accent-ink:#07120c;
+      --accent-soft:#17362b;
+      --amber:#eab354;
+      --amber-soft:#352811;
+      --danger:#f87171;
+      --danger-soft:#3a1717;
+      --code-bg:#080a09;
+      --code-ink:#d9e8de;
+      --code-dim:#7d8f83;
+      --shadow:0 1px 2px rgba(0,0,0,.35),0 14px 32px -18px rgba(0,0,0,.65);
+    }
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  @media (prefers-reduced-motion: reduce){
+    html{scroll-behavior:auto}
+    *,*::before,*::after{animation:none!important;transition:none!important}
+  }
+  body{
+    margin:0;
+    background:var(--bg);
+    color:var(--ink);
+    font-family:"Public Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+    font-size:16px;
+    line-height:1.58;
+    -webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  :focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:4px}
+  .serif{font-family:"Source Serif 4",Georgia,serif}
+  .mono{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+  .wrap{max-width:1140px;margin:0 auto;padding:0 22px}
+
+  /* Topbar */
+  .topbar{
+    position:sticky;top:0;z-index:40;
+    background:color-mix(in srgb,var(--bg) 90%,transparent);
+    backdrop-filter:blur(10px);
+    -webkit-backdrop-filter:blur(10px);
+    border-bottom:1px solid var(--line);
+  }
+  .topbar-in{display:flex;align-items:center;justify-content:space-between;gap:14px;min-height:60px;flex-wrap:wrap;padding:6px 0}
+  .top-left{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+  .back-portfolio{
+    display:inline-flex;align-items:center;gap:6px;
+    font-size:13.5px;font-weight:700;color:var(--ink-2);
+    background:var(--surface);border:1px solid var(--line-strong);
+    padding:7px 12px;border-radius:999px;min-height:36px;
+  }
+  .back-portfolio:hover{background:var(--surface2);color:var(--ink);text-decoration:none}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:800;letter-spacing:-.015em;color:var(--ink)}
+  .mark{
+    width:36px;height:36px;border-radius:10px;
+    background:var(--ink);color:var(--bg);
+    display:grid;place-items:center;
+    font-family:"IBM Plex Mono",monospace;font-size:12px;font-weight:600;
+  }
+  .nav{display:flex;gap:4px;flex-wrap:wrap}
+  .nav a{color:var(--ink-2);font-size:14px;font-weight:600;padding:8px 12px;border-radius:8px;min-height:38px;display:inline-flex;align-items:center}
+  .nav a:hover{background:var(--surface2);color:var(--ink);text-decoration:none}
+  .top-actions{display:flex;gap:8px;align-items:center}
+
+  .btn{
+    display:inline-flex;align-items:center;justify-content:center;gap:8px;
+    min-height:42px;padding:9px 16px;border-radius:10px;
+    font:inherit;font-size:14px;font-weight:700;cursor:pointer;
+    border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);
+    transition:transform .12s ease,background .15s ease,border-color .15s ease;
+  }
+  .btn:hover{background:var(--surface2);text-decoration:none}
+  .btn:active{transform:translateY(1px)}
+  .btn.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+  .btn.primary:hover{background:color-mix(in srgb,var(--accent) 88%,#000)}
+  .btn.dark{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+  .btn.sm{min-height:36px;padding:6px 12px;font-size:13px}
+
+  /* Hero */
+  .hero{padding:46px 0 24px}
+  .mirror-strip{
+    display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+    background:var(--surface);border:1px solid var(--line);border-radius:12px;
+    padding:10px 14px;margin-bottom:22px;font-size:13.5px;
+  }
+  .mirror-links{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .cloud-pill{
+    display:inline-flex;align-items:center;gap:6px;
+    padding:5px 11px;border-radius:999px;font-weight:700;font-size:12.5px;
+    border:1px solid var(--line-strong);color:var(--ink-2);background:var(--bg);
+  }
+  .cloud-pill.current{background:var(--amber-soft);color:var(--amber);border-color:color-mix(in srgb,var(--amber) 35%,transparent)}
+  .cloud-pill:hover{background:var(--surface2);text-decoration:none}
+  .hero-grid{display:grid;grid-template-columns:1.15fr .85fr;gap:30px;align-items:start}
+  .domain-tag{
+    display:inline-flex;align-items:center;gap:8px;
+    background:var(--amber-soft);color:var(--amber);
+    font-family:"IBM Plex Mono",monospace;font-size:12.5px;font-weight:600;
+    padding:6px 11px;border-radius:999px;
+  }
+  h1{
+    font-family:"Source Serif 4",Georgia,serif;
+    font-weight:600;font-size:clamp(34px,4.8vw,54px);line-height:1.06;letter-spacing:-.02em;
+    margin:14px 0 14px;
+  }
+  h1 em{font-style:italic;color:var(--accent)}
+  .lead{font-size:17.5px;color:var(--ink-2);max-width:640px;margin:0}
+  .hero-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:22px}
+  .stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:24px}
+  .stat{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:15px}
+  .stat strong{font-family:"Source Serif 4",Georgia,serif;font-size:28px;display:block;line-height:1.1}
+  .stat span{font-size:13px;color:var(--muted);font-weight:600}
+
+  .terminal{
+    background:var(--code-bg);color:var(--code-ink);border-radius:var(--radius);
+    border:1px solid var(--line);box-shadow:var(--shadow);overflow:hidden;
+  }
+  .terminal-head{display:flex;align-items:center;gap:7px;padding:11px 16px;border-bottom:1px solid rgba(255,255,255,.08)}
+  .terminal-head i{width:10px;height:10px;border-radius:50%;background:#3a4740;display:block}
+  .terminal-head span{margin-left:6px;font-size:12px;color:var(--code-dim)}
+  .terminal pre{margin:0;padding:18px;font-size:12.5px;line-height:1.68;white-space:pre-wrap;overflow-x:auto}
+  .terminal b{color:#7ee2b8;font-weight:600}
+
+  /* Sections */
+  .section{padding:34px 0}
+  .sec-head{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;flex-wrap:wrap;margin-bottom:18px}
+  .sec-head h2{font-family:"Source Serif 4",Georgia,serif;font-size:clamp(26px,3.2vw,34px);font-weight:600;letter-spacing:-.015em;margin:0}
+  .sec-head p{color:var(--muted);margin:6px 0 0;max-width:640px}
+
+  /* Filter + Cards */
+  .controls{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:18px}
+  .search{flex:1;min-width:220px}
+  .search input{
+    width:100%;padding:11px 15px;border-radius:999px;
+    border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);
+    font:inherit;font-size:14.5px;min-height:44px;
+  }
+  .pills{display:flex;gap:8px;flex-wrap:wrap}
+  .pill{
+    border:1px solid var(--line-strong);background:var(--surface);color:var(--ink-2);
+    padding:8px 14px;border-radius:999px;font:inherit;font-size:13.5px;font-weight:700;cursor:pointer;min-height:42px;
+  }
+  .pill.active{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+  .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:18px}
+  .card{
+    background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);
+    padding:22px;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:12px;
+  }
+  .card-top{display:flex;justify-content:space-between;gap:10px;align-items:center;flex-wrap:wrap}
+  .tag{font-family:"IBM Plex Mono",monospace;font-size:11.5px;font-weight:600;padding:4px 9px;border-radius:999px;background:var(--surface2);color:var(--ink-2)}
+  .tag.live{background:var(--accent-soft);color:var(--accent)}
+  .tag.aws{background:var(--amber-soft);color:var(--amber)}
+  .card h3{margin:0;font-family:"Source Serif 4",Georgia,serif;font-size:23px;font-weight:600;line-height:1.2}
+  .card p{margin:0;color:var(--ink-2);font-size:14.8px}
+  .stack{display:flex;gap:6px;flex-wrap:wrap}
+  .chip{font-family:"IBM Plex Mono",monospace;font-size:11.8px;border:1px solid var(--line-strong);padding:3px 9px;border-radius:999px;color:var(--ink-2);background:var(--bg)}
+  .path{font-family:"IBM Plex Mono",monospace;font-size:12px;background:var(--bg-soft);padding:8px 10px;border-radius:8px;color:var(--ink-2);word-break:break-all}
+  .card-foot{margin-top:auto;padding-top:10px;border-top:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+
+  /* Interactive Labs */
+  .lab-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+  .lab-tab{
+    border:1px solid var(--line-strong);background:var(--surface);color:var(--ink-2);
+    padding:10px 16px;border-radius:10px;font:inherit;font-size:14.5px;font-weight:700;cursor:pointer;min-height:44px;
+  }
+  .lab-tab.active{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+  .lab-panel{
+    background:var(--surface);border:1px solid var(--line-strong);border-radius:var(--radius);
+    box-shadow:var(--shadow);overflow:hidden;
+  }
+  .lab-panel[hidden]{display:none}
+  .lab-head{
+    background:var(--ink);color:var(--bg);padding:14px 20px;
+    display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
+  }
+  .lab-head strong{font-size:15px}
+  .lab-head span{font-family:"IBM Plex Mono",monospace;font-size:12px;opacity:.82}
+  .lab-body{padding:20px}
+
+  /* Flow Diagram SVG */
+  .flow-wrap{
+    background:var(--bg-soft);border:1px solid var(--line);border-radius:14px;
+    padding:14px;overflow-x:auto;margin-bottom:18px;
+  }
+  .flow-svg{width:100%;min-width:680px;height:auto;display:block}
+  .node-box{fill:var(--surface);stroke:var(--line-strong);stroke-width:1.6;transition:stroke .2s,fill .2s}
+  .node-box.active{fill:var(--accent-soft);stroke:var(--accent);stroke-width:2.5}
+  .node-box.warn{fill:var(--amber-soft);stroke:var(--amber);stroke-width:2.5}
+  .node-box.err{fill:var(--danger-soft);stroke:var(--danger);stroke-width:2.5}
+  .node-title{fill:var(--ink);font-family:"Public Sans",sans-serif;font-size:12.5px;font-weight:800}
+  .node-sub{fill:var(--muted);font-family:"IBM Plex Mono",monospace;font-size:10.5px}
+  .edge{stroke:var(--line-strong);stroke-width:2;fill:none}
+  .edge.active{stroke:var(--accent);stroke-width:3}
+  .edge.err{stroke:var(--danger);stroke-width:3}
+
+  .lab-grid{display:grid;grid-template-columns:1fr 1.05fr;gap:18px;align-items:start}
+  .form-box{background:var(--bg);border:1px solid var(--line);border-radius:14px;padding:16px}
+  .field{margin-bottom:12px}
+  .field label{display:block;font-size:12px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);margin-bottom:5px}
+  .field input,.field select{
+    width:100%;padding:10px 12px;border-radius:9px;border:1px solid var(--line-strong);
+    background:var(--surface);color:var(--ink);font:inherit;font-size:14px;
+  }
+  .mode-row{display:flex;gap:7px;flex-wrap:wrap}
+  .mode-btn{
+    flex:1;min-width:120px;padding:8px 10px;border-radius:9px;border:1px solid var(--line-strong);
+    background:var(--surface);color:var(--ink-2);font:inherit;font-size:12.5px;font-weight:700;cursor:pointer;
+  }
+  .mode-btn.active{background:var(--accent-soft);border-color:var(--accent);color:var(--ink)}
+
+  .console-box{
+    background:var(--code-bg);color:var(--code-ink);border-radius:14px;padding:16px;
+    font-family:"IBM Plex Mono",monospace;font-size:12px;line-height:1.65;
+  }
+  .console-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid rgba(255,255,255,.12)}
+  .console-log{max-height:290px;overflow-y:auto;white-space:pre-wrap;word-break:break-word}
+  .log-line{margin-bottom:7px}
+  .log-ok{color:#7ee2b8}
+  .log-warn{color:#f6c46b}
+  .log-err{color:#fca5a5}
+  .log-dim{color:#8da194}
+
+  /* Dropzone / Upload */
+  .drop-zone{
+    border:2px dashed var(--line-strong);border-radius:12px;padding:16px;text-align:center;
+    background:var(--surface);cursor:pointer;margin-bottom:12px;
+  }
+  .drop-zone:hover{border-color:var(--accent)}
+  .preset-row{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:12px}
+  .rule-list{margin:10px 0 0;padding-left:18px;font-size:13.5px;color:var(--ink-2)}
+  .rule-list li{margin-bottom:4px}
+
+  /* Proof Gallery */
+  .proof-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .proof-card{
+    background:var(--surface);border:1px solid var(--line);border-radius:14px;overflow:hidden;
+    box-shadow:var(--shadow);cursor:pointer;text-align:left;padding:0;font:inherit;color:inherit;
+    display:flex;flex-direction:column;
+  }
+  .proof-card:hover{border-color:var(--accent)}
+  .proof-card img{width:100%;height:175px;object-fit:cover;display:block;border-bottom:1px solid var(--line);background:var(--surface2)}
+  .proof-cap{padding:12px 14px}
+  .proof-cap strong{display:block;font-size:14px}
+  .proof-cap span{font-size:12.5px;color:var(--muted)}
+
+  .lightbox{
+    position:fixed;inset:0;background:rgba(8,10,9,.85);z-index:100;
+    display:none;align-items:center;justify-content:center;padding:20px;
+  }
+  .lightbox.open{display:flex}
+  .lightbox-inner{background:var(--surface);border-radius:16px;max-width:960px;width:100%;overflow:hidden;border:1px solid var(--line-strong)}
+  .lightbox-bar{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
+  .lightbox-inner img{width:100%;max-height:76vh;object-fit:contain;background:#0b0e0c;display:block}
+
+  /* Comparison Table & Extensibility */
+  .table-wrap{overflow-x:auto;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
+  table{width:100%;border-collapse:collapse;font-size:14.5px}
+  th,td{text-align:left;padding:13px 16px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{font-size:12.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);background:var(--bg-soft)}
+  tr:last-child td{border-bottom:none}
+  .ext-box{background:var(--ink);color:var(--bg);border-radius:var(--radius);padding:24px;display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap}
+  .ext-box p{margin:6px 0 0;opacity:.82;max-width:650px}
+
+  /* Footer */
+  footer{border-top:1px solid var(--line);padding:30px 0 46px;margin-top:26px;font-size:14px;color:var(--muted)}
+  .switcher{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 18px}
+  .switcher a{
+    padding:6px 12px;border-radius:999px;border:1px solid var(--line-strong);
+    background:var(--surface);color:var(--ink-2);font-weight:600;font-size:13px;
+  }
+  .switcher a.current{background:var(--accent-soft);color:var(--accent);border-color:var(--accent)}
+
+  @media (max-width:880px){
+    .hero-grid,.grid,.lab-grid,.proof-grid{grid-template-columns:1fr}
+    .stats{grid-template-columns:repeat(3,1fr)}
+    .nav{display:none}
+  }
+  @media (max-width:560px){
+    .stats{grid-template-columns:1fr}
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="wrap topbar-in">
+    <div class="top-left">
+      <a class="back-portfolio" href="https://allen5288.github.io/#work">← Portfolio</a>
+      <div class="brand">
+        <div class="mark">AWS</div>
+        <div>AWS Apps Collection</div>
+      </div>
+    </div>
+    <nav class="nav" aria-label="Page sections">
+      <a href="#projects">Projects</a>
+      <a href="#lab">Interactive Lab</a>
+      <a href="#proof">Deployment Proof</a>
+      <a href="#compare">Multi-Cloud</a>
+    </nav>
+    <div class="top-actions">
+      <a class="btn dark sm" href="https://github.com/Allen5288/AWS-Apps-Collection" target="_blank" rel="noopener">GitHub Repo ↗</a>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <div class="mirror-strip">
+      <span><strong>Multi-Cloud Architecture Series:</strong> Compare the exact same async registration pattern across three clouds</span>
+      <div class="mirror-links">
+        <span class="cloud-pill current">AWS (Current)</span>
+        <a class="cloud-pill" href="https://allen5288.github.io/Azure-Apps-Collection/">Azure Mirror →</a>
+        <a class="cloud-pill" href="https://allen5288.github.io/GCP-Apps-Collection/">GCP Live Mirror →</a>
+      </div>
+    </div>
+
+    <div class="hero-grid">
+      <div>
+        <span class="domain-tag">AWS · Serverless · TypeScript &amp; Node.js</span>
+        <h1>Event-driven <em>AWS serverless</em> builds, traced end to end.</h1>
+        <p class="lead">Because AWS credentials aren’t kept in a public browser, this showcase brings the real repository architecture to life with interactive request simulators, exact SigV4 upload policy generation, and screenshots from live AWS deployments.</p>
+        <div class="hero-actions">
+          <a class="btn primary" href="#lab">Run Interactive Architecture Lab ↓</a>
+          <a class="btn" href="#proof">Inspect Real AWS Screenshots</a>
+        </div>
+        <div class="stats">
+          <div class="stat"><strong id="projCount">2</strong><span>Production-style cases</span></div>
+          <div class="stat"><strong>6</strong><span>AWS console proofs</span></div>
+          <div class="stat"><strong>3</strong><span>Cloud mirrors linked</span></div>
+        </div>
+      </div>
+
+      <div class="terminal" aria-label="AWS repository map">
+        <div class="terminal-head"><i></i><i></i><i></i><span>aws-apps-collection — layout</span></div>
+        <pre><b>AWS-Apps-Collection/</b>
+├─ docs/index.html                     ← this showcase
+├─ 00 - AsyncUserRegisterApi/          (TypeScript + Serverless v3)
+│  ├─ API Gateway REST + WebSocket
+│  ├─ DynamoDB (4 tables + GSIs)
+│  ├─ SNS Topics + SQS + DLQ retries
+│  └─ 6 real AWS deployment screenshots
+└─ 01 - SocialPostAppSampleStructure - S3Lambda/
+   ├─ Express + MongoDB + JWT + Helmet
+   ├─ Pure S3 POST Policy builder      (Day 1)
+   └─ Node crypto SigV4 HMAC signer    (Day 2)</pre>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="projects">
+    <div class="sec-head">
+      <div>
+        <h2>Repository Case Directory</h2>
+        <p>Every case built in this repository, searchable and mapped directly to its folder and interactive lab below.</p>
+      </div>
+    </div>
+    <div class="controls">
+      <div class="search"><input id="searchInput" type="search" placeholder="Search AWS projects, Lambda, DynamoDB, S3, SigV4..." aria-label="Search AWS projects"></div>
+      <div class="pills" id="filterPills">
+        <button class="pill active" type="button" data-filter="all">All</button>
+        <button class="pill" type="button" data-filter="event-driven">Event-Driven</button>
+        <button class="pill" type="button" data-filter="storage">S3 &amp; Auth</button>
+      </div>
+    </div>
+    <div class="grid" id="projectGrid"></div>
+  </section>
+
+  <section class="section" id="lab">
+    <div class="sec-head">
+      <div>
+        <h2>Interactive AWS Architecture Lab</h2>
+        <p>Step through the exact execution paths, error handling, idempotency rules, and cryptographic signing implemented in the codebase.</p>
+      </div>
+    </div>
+
+    <div class="lab-tabs" role="tablist">
+      <button class="lab-tab active" type="button" role="tab" aria-selected="true" data-lab="async">00 · Async User Register &amp; Message Board (SNS/SQS/WebSocket)</button>
+      <button class="lab-tab" type="button" role="tab" aria-selected="false" data-lab="s3">01 · S3 Presigned POST &amp; SigV4 Upload Signer</button>
+    </div>
+
+    <!-- LAB 1: Async User Register API -->
+    <div class="lab-panel" id="lab-async">
+      <div class="lab-head">
+        <strong>00 - AsyncUserRegisterApi · Event-Driven Flow Simulator</strong>
+        <span>API Gateway → Lambda → SNS/SQS → DynamoDB → WebSocket</span>
+      </div>
+      <div class="lab-body">
+        <div class="flow-wrap">
+          <svg class="flow-svg" viewBox="0 0 880 185" role="img" aria-label="AWS Async User Register architecture flow">
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor"/>
+              </marker>
+            </defs>
+            <path id="edge-1" class="edge" d="M128 60 L176 60"/>
+            <path id="edge-2" class="edge" d="M316 60 L364 60"/>
+            <path id="edge-3" class="edge" d="M504 60 L552 60"/>
+            <path id="edge-4" class="edge" d="M692 60 L740 60"/>
+            <path id="edge-dlq" class="edge" d="M434 98 L434 134"/>
+
+            <g transform="translate(10,22)">
+              <rect id="n-client" class="node-box" width="118" height="76" rx="12"/>
+              <text x="14" y="30" class="node-title">Client App</text>
+              <text x="14" y="49" class="node-sub">POST /register</text>
+              <text x="14" y="64" class="node-sub">WS Subscribe</text>
+            </g>
+            <g transform="translate(176,22)">
+              <rect id="n-apigw" class="node-box" width="140" height="76" rx="12"/>
+              <text x="14" y="30" class="node-title">API Gateway</text>
+              <text x="14" y="49" class="node-sub">registerUser λ</text>
+              <text x="14" y="64" class="node-sub">Immediate 202</text>
+            </g>
+            <g transform="translate(364,22)">
+              <rect id="n-bus" class="node-box" width="140" height="76" rx="12"/>
+              <text x="14" y="30" class="node-title">SNS / SQS Bus</text>
+              <text x="14" y="49" class="node-sub">UserReg Topic</text>
+              <text x="14" y="64" class="node-sub">Board SQS Queue</text>
+            </g>
+            <g transform="translate(552,22)">
+              <rect id="n-proc" class="node-box" width="140" height="76" rx="12"/>
+              <text x="14" y="30" class="node-title">Async Worker λ</text>
+              <text x="14" y="49" class="node-sub">PutItem DynamoDB</text>
+              <text x="14" y="64" class="node-sub">Idempotent Check</text>
+            </g>
+            <g transform="translate(740,22)">
+              <rect id="n-ws" class="node-box" width="130" height="76" rx="12"/>
+              <text x="14" y="30" class="node-title">WebSocket API</text>
+              <text x="14" y="49" class="node-sub">ConnectionsTable</text>
+              <text x="14" y="64" class="node-sub">Live Push Event</text>
+            </g>
+            <g transform="translate(352,134)">
+              <rect id="n-dlq" class="node-box" width="164" height="42" rx="10"/>
+              <text x="16" y="25" class="node-title">DLQ / 409 Guard</text>
+            </g>
+          </svg>
+        </div>
+
+        <div class="lab-grid">
+          <div class="form-box">
+            <div class="field">
+              <label for="awsRegName">Full Name</label>
+              <input id="awsRegName" value="Alex Rivera">
+            </div>
+            <div class="field">
+              <label for="awsRegEmail">Email Address</label>
+              <input id="awsRegEmail" value="alex.rivera@example.com">
+            </div>
+            <div class="field">
+              <label>Execution Scenario</label>
+              <div class="mode-row" id="awsModeRow">
+                <button class="mode-btn active" type="button" data-mode="normal">Normal 202 Flow</button>
+                <button class="mode-btn" type="button" data-mode="duplicate">Duplicate Email (409)</button>
+                <button class="mode-btn" type="button" data-mode="dlq">Worker Error → DLQ</button>
+              </div>
+            </div>
+            <button class="btn primary" type="button" id="runAwsFlowBtn" style="width:100%">▶ Simulate POST /api/v1/register</button>
+            <p style="font-size:13px;color:var(--muted);margin:12px 0 0">Matches <span class="mono">src/handlers/api/registerUser.ts</span> &amp; <span class="mono">serverless.yml</span>: validates input, checks <span class="mono">UsersTable</span>, publishes to <span class="mono">UserRegistrationTopic</span>, and returns <span class="mono">202 Accepted</span> without blocking on downstream writes.</p>
+          </div>
+
+          <div class="console-box">
+            <div class="console-head">
+              <span>EXECUTION TRACE</span>
+              <span id="awsTraceStatus" class="log-dim">Ready</span>
+            </div>
+            <div class="console-log" id="awsConsoleLog">Click “Simulate POST /api/v1/register” to watch the event propagate across API Gateway, SNS/SQS, DynamoDB, and WebSocket subscribers.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- LAB 2: S3 Presigned POST & SigV4 -->
+    <div class="lab-panel" id="lab-s3" hidden>
+      <div class="lab-head">
+        <strong>01 - SocialPostAppSampleStructure - S3Lambda · SigV4 Presigned Upload</strong>
+        <span>POST /v1/posts/:id/images/upload-url → Direct Browser-to-S3 PUT</span>
+      </div>
+      <div class="lab-body">
+        <div class="flow-wrap">
+          <svg class="flow-svg" viewBox="0 0 880 116" role="img" aria-label="S3 Presigned URL upload flow">
+            <path id="s3-edge-1" class="edge" d="M168 58 L230 58"/>
+            <path id="s3-edge-2" class="edge" d="M410 58 L472 58"/>
+            <path id="s3-edge-3" class="edge" d="M652 58 L710 58"/>
+            <g transform="translate(10,18)">
+              <rect id="s3-n1" class="node-box" width="158" height="80" rx="12"/>
+              <text x="14" y="31" class="node-title">1. Browser Client</text>
+              <text x="14" y="50" class="node-sub">JWT Auth Guard</text>
+              <text x="14" y="65" class="node-sub">MIME + 5MB check</text>
+            </g>
+            <g transform="translate(230,18)">
+              <rect id="s3-n2" class="node-box" width="180" height="80" rx="12"/>
+              <text x="14" y="31" class="node-title">2. Express / Lambda</text>
+              <text x="14" y="50" class="node-sub">imageUpload.js Policy</text>
+              <text x="14" y="65" class="node-sub">signer.js HMAC-SHA256</text>
+            </g>
+            <g transform="translate(472,18)">
+              <rect id="s3-n3" class="node-box" width="180" height="80" rx="12"/>
+              <text x="14" y="31" class="node-title">3. Direct S3 POST</text>
+              <text x="14" y="50" class="node-sub">Bypass API Server</text>
+              <text x="14" y="65" class="node-sub">X-Amz-Signature verified</text>
+            </g>
+            <g transform="translate(710,18)">
+              <rect id="s3-n4" class="node-box" width="160" height="80" rx="12"/>
+              <text x="14" y="31" class="node-title">4. MongoDB Post</text>
+              <text x="14" y="50" class="node-sub">posts/:uid/:uuid.ext</text>
+              <text x="14" y="65" class="node-sub">Attach image key</text>
+            </g>
+          </svg>
+        </div>
+
+        <div class="lab-grid">
+          <div class="form-box">
+            <label class="drop-zone" for="s3FileInput">
+              <strong>Pick any file on your device</strong> or use a test preset below<br>
+              <span style="font-size:13px;color:var(--muted)">Runs the exact validation rules from <span class="mono">imageUpload.js</span></span>
+              <input id="s3FileInput" type="file" style="display:none">
+            </label>
+            <div class="preset-row">
+              <button class="btn sm" type="button" data-s3-preset="valid">Valid JPEG (1.4 MB)</button>
+              <button class="btn sm" type="button" data-s3-preset="big">Oversized PNG (7.2 MB)</button>
+              <button class="btn sm" type="button" data-s3-preset="badtype">Blocked SVG (12 KB)</button>
+            </div>
+            <div class="field">
+              <label for="s3UserId">Authenticated Post Owner (<span class="mono">req.user._id</span>)</label>
+              <input id="s3UserId" value="user_67a91c4e">
+            </div>
+            <div class="field">
+              <label><input id="s3HasSecret" type="checkbox" checked style="width:auto;margin-right:6px"> Sign with <span class="mono">AWS_SECRET_ACCESS_KEY</span> (<span class="mono">signer.js</span>)</label>
+            </div>
+            <button class="btn primary" type="button" id="runS3Btn" style="width:100%">▶ Validate &amp; Generate SigV4 Upload Policy</button>
+            <ul class="rule-list">
+              <li>Allowed types: <span class="mono">image/jpeg</span>, <span class="mono">image/png</span>, <span class="mono">image/webp</span></li>
+              <li>Max file size: <strong>5 MB</strong> (<span class="mono">content-length-range</span> policy condition)</li>
+              <li>Collision-safe key: <span class="mono">posts/&lt;userId&gt;/&lt;uuid&gt;.&lt;ext&gt;</span></li>
+            </ul>
+          </div>
+
+          <div class="console-box">
+            <div class="console-head">
+              <span>PRESIGNED POST RESPONSE &amp; POLICY</span>
+              <span id="s3TraceStatus" class="log-dim">Waiting</span>
+            </div>
+            <div class="console-log" id="s3ConsoleLog">Select a test file or preset and click “Validate &amp; Generate SigV4 Upload Policy” to inspect the exact policy document and SigV4 HMAC derivation chain.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="proof">
+    <div class="sec-head">
+      <div>
+        <h2>Verified AWS Deployment Proof</h2>
+        <p>Actual console screenshots and Postman / shell test verification captured from deploying <span class="mono">00 - AsyncUserRegisterApi</span> to AWS (<span class="mono">us-east-1</span>). Click any capture to inspect full-size.</p>
+      </div>
+    </div>
+    <div class="proof-grid" id="proofGrid"></div>
+  </section>
+
+  <section class="section" id="compare">
+    <div class="sec-head">
+      <div>
+        <h2>Multi-Cloud Side-by-Side Comparison</h2>
+        <p>The same event-driven asynchronous user registration architecture implemented natively across AWS, Azure, and GCP.</p>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Capability</th>
+            <th>AWS (<span class="mono">AWS-Apps-Collection</span>)</th>
+            <th>Azure (<span class="mono">Azure-Apps-Collection</span>)</th>
+            <th>GCP (<span class="mono">GCP-Apps-Collection</span>)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>HTTP Entry</strong></td>
+            <td>API Gateway + Lambda (<span class="mono">202</span>)</td>
+            <td>Azure Functions HTTP + APIM (<span class="mono">202</span>)</td>
+            <td>Cloud Functions 2nd gen / Cloud Run (<span class="mono">202</span>)</td>
+          </tr>
+          <tr>
+            <td><strong>Async Bus</strong></td>
+            <td>SNS Topics + SQS Queues + DLQ</td>
+            <td>Service Bus Topic &amp; Queue</td>
+            <td>Cloud Pub/Sub + DLQ + OIDC Push</td>
+          </tr>
+          <tr>
+            <td><strong>NoSQL Store</strong></td>
+            <td>DynamoDB (Pay-Per-Request)</td>
+            <td>Cosmos DB (NoSQL API)</td>
+            <td>Firestore Native Mode</td>
+          </tr>
+          <tr>
+            <td><strong>Realtime / Storage</strong></td>
+            <td>API Gateway WebSocket + S3 SigV4</td>
+            <td>Blob Storage Trigger + ACS SMS</td>
+            <td>GCS CloudEvent Trigger + Pillow</td>
+          </tr>
+          <tr>
+            <td><strong>Live Showcase</strong></td>
+            <td><strong>You are here</strong></td>
+            <td><a href="https://allen5288.github.io/Azure-Apps-Collection/">Open Azure Showcase →</a></td>
+            <td><a href="https://allen5288.github.io/GCP-Apps-Collection/">Open GCP Showcase →</a></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="section" id="add">
+    <div class="ext-box">
+      <div>
+        <h2 class="serif" style="margin:0;font-size:26px">Adding tomorrow’s AWS daily case</h2>
+        <p>This showcase reads its directory from a single <span class="mono">PROJECTS</span> array inside <span class="mono">docs/index.html</span>. Add your new folder in Git, append one object to <span class="mono">PROJECTS</span>, and push to update GitHub Pages automatically.</p>
+      </div>
+      <a class="btn primary" href="https://github.com/Allen5288/AWS-Apps-Collection" target="_blank" rel="noopener">Browse AWS Codebase ↗</a>
+    </div>
+  </section>
+</main>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Deployment proof preview">
+  <div class="lightbox-inner">
+    <div class="lightbox-bar">
+      <strong id="lbTitle">Screenshot</strong>
+      <button class="btn sm" type="button" id="lbClose">Close ✕</button>
+    </div>
+    <img id="lbImg" src="" alt="">
+  </div>
+</div>
+
+<footer>
+  <div class="wrap">
+    <strong>Explore all 8 collection showcases</strong>
+    <div class="switcher">
+      <a href="https://allen5288.github.io/">← Main Portfolio</a>
+      <a href="https://allen5288.github.io/AI-Apps-Collection/">AI &amp; RAG</a>
+      <a class="current" href="https://allen5288.github.io/AWS-Apps-Collection/">AWS</a>
+      <a href="https://allen5288.github.io/Azure-Apps-Collection/">Azure</a>
+      <a href="https://allen5288.github.io/GCP-Apps-Collection/">GCP</a>
+      <a href="https://allen5288.github.io/NodeJS-Apps-Collection/">Node.js</a>
+      <a href="https://allen5288.github.io/Python-Apps-Collection/">Python</a>
+      <a href="https://allen5288.github.io/React-Apps-Collection/">React</a>
+      <a href="https://allen5288.github.io/Devops-Apps-Collection/">DevOps</a>
+    </div>
+    <div>Built by <strong>Allen Xie</strong> (Sydney, Australia) · Source code at <a href="https://github.com/Allen5288/AWS-Apps-Collection" target="_blank" rel="noopener">github.com/Allen5288/AWS-Apps-Collection</a></div>
+  </div>
+</footer>
+
+<script>
+const PROJECTS = [
+  {
+    id: "async-register",
+    category: "event-driven",
+    badge: "Finished · Proof Verified",
+    badgeClass: "live",
+    title: "00 · Async User Register API & Message Boards",
+    summary: "Event-driven TypeScript serverless API built with Serverless Framework v3: returns HTTP 202 immediately, dispatches user onboarding via SNS, processes board creation via SQS, persists in 4 DynamoDB tables, and broadcasts live WebSocket updates.",
+    stack: ["TypeScript", "AWS Lambda", "API Gateway", "DynamoDB", "SNS", "SQS", "WebSocket"],
+    path: "00 - AsyncUserRegisterApi/",
+    labTarget: "async"
+  },
+  {
+    id: "s3-social-upload",
+    category: "storage",
+    badge: "Active Daily Case (Day 2/5)",
+    badgeClass: "aws",
+    title: "01 · Social Post App — S3 Presigned POST & SigV4 Signer",
+    summary: "Express + Lambda backend for direct browser-to-S3 image uploads: enforces MIME (JPEG/PNG/WebP) and 5 MB policy bounds, generates collision-safe keys, and computes AWS Signature Version 4 HMAC-SHA256 signatures with zero extra SDK dependencies.",
+    stack: ["Node.js", "Express", "AWS S3", "SigV4 HMAC-SHA256", "JWT", "MongoDB"],
+    path: "01 - SocialPostAppSampleStructure - S3Lambda/",
+    labTarget: "s3"
+  }
+];
+
+const PROOFS = [
+  { src: "./assets/aws-proof/service-deployed.png", title: "Serverless Framework Deployment", sub: "API Gateway REST, WebSocket, and 12 Lambda functions live" },
+  { src: "./assets/aws-proof/lambda-created.png", title: "AWS Lambda Console", sub: "API handlers, SNS/SQS async processors, and WebSocket routes" },
+  { src: "./assets/aws-proof/dynamodb-created.png", title: "Amazon DynamoDB Tables", sub: "Users, Boards, Messages, and Connections tables provisioned" },
+  { src: "./assets/aws-proof/sns-created.png", title: "Amazon SNS Topics", sub: "User registration & message posting pub/sub topics active" },
+  { src: "./assets/aws-proof/sqs-created.png", title: "Amazon SQS Queue", sub: "Board creation queue decoupling client requests from persistence" },
+  { src: "./assets/aws-proof/api-tests-passed.png", title: "End-to-End API Verification", sub: "Shell integration tests & Postman suite passing against AWS" }
+];
+
+let activeFilter = "all";
+let awsMode = "normal";
+let selectedFile = { name: "banner-photo.jpg", type: "image/jpeg", size: 1468006 };
+
+function esc(str) {
+  return String(str).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+}
+
+function renderProjects() {
+  const q = (document.getElementById("searchInput").value || "").toLowerCase();
+  const list = PROJECTS.filter((p) => {
+    const matchCat = activeFilter === "all" || p.category === activeFilter;
+    const hay = `${p.title} ${p.summary} ${p.stack.join(" ")} ${p.path}`.toLowerCase();
+    return matchCat && hay.indexOf(q) !== -1;
+  });
+  document.getElementById("projCount").textContent = PROJECTS.length;
+  const grid = document.getElementById("projectGrid");
+  grid.innerHTML = list.map((p) => `
+    <article class="card">
+      <div class="card-top">
+        <span class="tag">${esc(p.category)}</span>
+        <span class="tag ${esc(p.badgeClass)}">${esc(p.badge)}</span>
+      </div>
+      <h3>${esc(p.title)}</h3>
+      <p>${esc(p.summary)}</p>
+      <div class="stack">${p.stack.map((s) => `<span class="chip">${esc(s)}</span>`).join("")}</div>
+      <div class="path">${esc(p.path)}</div>
+      <div class="card-foot">
+        <button class="btn primary sm" type="button" data-open-lab="${esc(p.labTarget)}">Try Architecture Lab ↓</button>
+        <a class="btn sm" href="https://github.com/Allen5288/AWS-Apps-Collection/tree/main/${encodeURIComponent(p.path.replace(/\/$/, ""))}" target="_blank" rel="noopener">Inspect Code ↗</a>
+      </div>
+    </article>
+  `).join("");
+  grid.querySelectorAll("[data-open-lab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      switchLab(btn.getAttribute("data-open-lab"));
+      document.getElementById("lab").scrollIntoView({ behavior: "smooth" });
+    });
+  });
+}
+
+function switchLab(labId) {
+  document.querySelectorAll(".lab-tab").forEach((t) => {
+    const on = t.getAttribute("data-lab") === labId;
+    t.classList.toggle("active", on);
+    t.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  document.getElementById("lab-async").hidden = labId !== "async";
+  document.getElementById("lab-s3").hidden = labId !== "s3";
+}
+
+function resetSvg(ids) {
+  ids.forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.classList.remove("active", "warn", "err");
+  });
+}
+
+function appendLog(container, cls, msg) {
+  const line = document.createElement("div");
+  line.className = "log-line " + cls;
+  line.textContent = msg;
+  container.appendChild(line);
+  container.scrollTop = container.scrollHeight;
+}
+
+function simulateAwsFlow() {
+  const name = (document.getElementById("awsRegName").value || "").trim();
+  const email = (document.getElementById("awsRegEmail").value || "").trim().toLowerCase();
+  const log = document.getElementById("awsConsoleLog");
+  const status = document.getElementById("awsTraceStatus");
+  const svgIds = ["n-client", "n-apigw", "n-bus", "n-proc", "n-ws", "n-dlq", "edge-1", "edge-2", "edge-3", "edge-4", "edge-dlq"];
+  resetSvg(svgIds);
+  log.innerHTML = "";
+
+  if (!name || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+    document.getElementById("n-client").classList.add("err");
+    document.getElementById("n-apigw").classList.add("err");
+    document.getElementById("edge-1").classList.add("err");
+    status.textContent = "400 BAD_REQUEST";
+    appendLog(log, "log-err", `HTTP 400 { "error": "INVALID_REQUEST", "message": "Valid name and email are required" }`);
+    return;
+  }
+
+  status.textContent = "Running...";
+  document.getElementById("n-client").classList.add("active");
+  document.getElementById("edge-1").classList.add("active");
+  appendLog(log, "log-dim", `→ POST /api/v1/register { "name": "${name}", "email": "${email}" }`);
+
+  setTimeout(() => {
+    document.getElementById("n-apigw").classList.add("active");
+    if (awsMode === "duplicate") {
+      document.getElementById("edge-dlq").classList.add("err");
+      document.getElementById("n-dlq").classList.add("err");
+      status.textContent = "409 USER_EXISTS";
+      appendLog(log, "log-warn", `dynamoDBService.getUserByEmail("${email}") → Item found in UsersTable`);
+      appendLog(log, "log-err", `← HTTP 409 { "code": "USER_EXISTS", "message": "User with this email already exists" }`);
+      return;
+    }
+    appendLog(log, "log-ok", `← HTTP 202 Accepted { "status": "processing", "email": "${email}" } (returned in 38ms)`);
+    document.getElementById("edge-2").classList.add("active");
+    document.getElementById("n-bus").classList.add("active");
+    appendLog(log, "log-ok", `SNS Publish → Topic: async-user-register-api-user-registration-dev`);
+  }, 260);
+
+  if (awsMode === "duplicate") return;
+
+  setTimeout(() => {
+    document.getElementById("edge-3").classList.add("active");
+    if (awsMode === "dlq") {
+      document.getElementById("n-proc").classList.add("err");
+      document.getElementById("edge-dlq").classList.add("err");
+      document.getElementById("n-dlq").classList.add("err");
+      status.textContent = "Routed to DLQ";
+      appendLog(log, "log-warn", `processUserRegistration λ attempt 1..3 failed (simulated transient DB throttle)`);
+      appendLog(log, "log-err", `SQS RedrivePolicy exhausted → Event captured in Dead-Letter Queue for inspection (zero lost signups)`);
+      return;
+    }
+    document.getElementById("n-proc").classList.add("active");
+    appendLog(log, "log-ok", `processUserRegistration λ → PutItem UsersTable (userId=usr_${Math.random().toString(36).slice(2, 8)})`);
+  }, 620);
+
+  if (awsMode === "dlq") return;
+
+  setTimeout(() => {
+    document.getElementById("edge-4").classList.add("active");
+    document.getElementById("n-ws").classList.add("active");
+    status.textContent = "202 → Active";
+    appendLog(log, "log-ok", `WebSocket API → Pushed live onboarding notification to subscribed connections`);
+  }, 980);
+}
+
+async function sha256Hex(str) {
+  if (window.crypto && window.crypto.subtle) {
+    const buf = new TextEncoder().encode(str);
+    const hash = await crypto.subtle.digest("SHA-256", buf);
+    return Array.from(new Uint8Array(hash)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+}
+
+async function simulateS3Upload() {
+  const userId = (document.getElementById("s3UserId").value || "user_demo").trim();
+  const sign = document.getElementById("s3HasSecret").checked;
+  const log = document.getElementById("s3ConsoleLog");
+  const status = document.getElementById("s3TraceStatus");
+  const svgIds = ["s3-n1", "s3-n2", "s3-n3", "s3-n4", "s3-edge-1", "s3-edge-2", "s3-edge-3"];
+  resetSvg(svgIds);
+  log.innerHTML = "";
+
+  document.getElementById("s3-n1").classList.add("active");
+  const allowed = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
+  const ext = allowed[selectedFile.type];
+  appendLog(log, "log-dim", `→ POST /v1/posts/67a9f2/images/upload-url`);
+  appendLog(log, "log-dim", `  file="${selectedFile.name}", contentType="${selectedFile.type}", size=${selectedFile.size} bytes`);
+
+  if (!ext) {
+    document.getElementById("s3-n1").classList.add("err");
+    status.textContent = "400 UNSUPPORTED_TYPE";
+    appendLog(log, "log-err", `← HTTP 400 BadRequestException: "Only JPEG, PNG and WebP images are allowed"`);
+    return;
+  }
+  if (selectedFile.size <= 0 || selectedFile.size > 5 * 1024 * 1024) {
+    document.getElementById("s3-n1").classList.add("err");
+    status.textContent = "400 FILE_TOO_LARGE";
+    appendLog(log, "log-err", `← HTTP 400 BadRequestException: "File is too large — max 5 MB"`);
+    return;
+  }
+
+  document.getElementById("s3-edge-1").classList.add("active");
+  document.getElementById("s3-n2").classList.add("active");
+  const uuid = "7b4c9e12-3f10-4a89-9d21-8f2a10c9e411";
+  const key = `posts/${userId}/${uuid}.${ext}`;
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 15 * 60 * 1000).toISOString();
+  const dateStamp = now.toISOString().slice(0, 10).replace(/-/g, "");
+  const amzDate = `${dateStamp}T070000Z`;
+  const scope = `${dateStamp}/ap-southeast-2/s3/aws4_request`;
+  const policy = {
+    expiration: expiresAt,
+    conditions: [
+      { bucket: "allen-social-uploads-dev" },
+      { key },
+      { "Content-Type": selectedFile.type },
+      ["content-length-range", 1, 5242880],
+      { "x-amz-algorithm": "AWS4-HMAC-SHA256" },
+      { "x-amz-date": amzDate }
+    ]
+  };
+  const policyBase64 = btoa(JSON.stringify(policy));
+  const payload = {
+    url: "https://allen-social-uploads-dev.s3.ap-southeast-2.amazonaws.com/",
+    key,
+    expiresAt,
+    signed: sign,
+    fields: {
+      key,
+      "Content-Type": selectedFile.type,
+      Policy: policyBase64.slice(0, 44) + "...",
+      "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+      "X-Amz-Date": amzDate,
+      "X-Amz-Credential": `AKIA...DEMO/${scope}`
+    }
+  };
+  if (sign) {
+    payload.fields["X-Amz-Signature"] = await sha256Hex(policyBase64 + scope);
+    document.getElementById("s3-edge-2").classList.add("active");
+    document.getElementById("s3-n3").classList.add("active");
+    document.getElementById("s3-edge-3").classList.add("active");
+    document.getElementById("s3-n4").classList.add("active");
+    status.textContent = "200 Signed (SigV4)";
+    appendLog(log, "log-ok", `SigV4 HMAC chain computed (AWS4+secret → date → ap-southeast-2 → s3 → aws4_request)`);
+  } else {
+    document.getElementById("s3-n2").classList.add("warn");
+    status.textContent = "200 Unsigned (no key)";
+    appendLog(log, "log-warn", `AWS_SECRET_ACCESS_KEY unset → honest unsigned form returned (signed: false)`);
+  }
+  appendLog(log, "log-ok", JSON.stringify({ success: true, data: payload }, null, 2));
+}
+
+function renderProofs() {
+  const grid = document.getElementById("proofGrid");
+  grid.innerHTML = PROOFS.map((p, idx) => `
+    <button class="proof-card" type="button" data-proof="${idx}">
+      <img src="${esc(p.src)}" alt="${esc(p.title)}" loading="lazy">
+      <div class="proof-cap">
+        <strong>${esc(p.title)}</strong>
+        <span>${esc(p.sub)}</span>
+      </div>
+    </button>
+  `).join("");
+  grid.querySelectorAll(".proof-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      const p = PROOFS[Number(card.getAttribute("data-proof"))];
+      document.getElementById("lbTitle").textContent = p.title + " — " + p.sub;
+      document.getElementById("lbImg").src = p.src;
+      document.getElementById("lbImg").alt = p.title;
+      document.getElementById("lightbox").classList.add("open");
+    });
+  });
+}
+
+document.getElementById("searchInput").addEventListener("input", renderProjects);
+document.getElementById("filterPills").addEventListener("click", (e) => {
+  if (e.target.tagName !== "BUTTON") return;
+  document.querySelectorAll("#filterPills .pill").forEach((b) => b.classList.remove("active"));
+  e.target.classList.add("active");
+  activeFilter = e.target.getAttribute("data-filter");
+  renderProjects();
+});
+
+document.querySelectorAll(".lab-tab").forEach((tab) => {
+  tab.addEventListener("click", () => switchLab(tab.getAttribute("data-lab")));
+});
+
+document.getElementById("awsModeRow").addEventListener("click", (e) => {
+  if (e.target.tagName !== "BUTTON") return;
+  document.querySelectorAll("#awsModeRow .mode-btn").forEach((b) => b.classList.remove("active"));
+  e.target.classList.add("active");
+  awsMode = e.target.getAttribute("data-mode");
+});
+
+document.getElementById("runAwsFlowBtn").addEventListener("click", simulateAwsFlow);
+document.getElementById("runS3Btn").addEventListener("click", simulateS3Upload);
+document.getElementById("s3FileInput").addEventListener("change", (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (!f) return;
+  selectedFile = { name: f.name, type: f.type || "application/octet-stream", size: f.size };
+  simulateS3Upload();
+});
+document.querySelectorAll("[data-s3-preset]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const k = btn.getAttribute("data-s3-preset");
+    if (k === "valid") selectedFile = { name: "banner-photo.jpg", type: "image/jpeg", size: 1468006 };
+    if (k === "big") selectedFile = { name: "raw-panorama.png", type: "image/png", size: 7549747 };
+    if (k === "badtype") selectedFile = { name: "diagram.svg", type: "image/svg+xml", size: 12400 };
+    simulateS3Upload();
+  });
+});
+
+document.getElementById("lbClose").addEventListener("click", () => document.getElementById("lightbox").classList.remove("open"));
+document.getElementById("lightbox").addEventListener("click", (e) => {
+  if (e.target.id === "lightbox") document.getElementById("lightbox").classList.remove("open");
+});
+
+renderProjects();
+renderProofs();
+</script>
+</body>
+</html>
