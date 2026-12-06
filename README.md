@@ -1,5 +1,7 @@
 # AWS Deployment Project Collections
 
+> **Live Interactive Showcase:** [allen5288.github.io/AWS-Apps-Collection](https://allen5288.github.io/AWS-Apps-Collection/) · **Main Portfolio:** [allen5288.github.io](https://allen5288.github.io/)
+
 A comprehensive collection of AWS serverless applications and deployment examples, showcasing various AWS services, architectures, and deployment patterns.
 
 ## 🎯 Overview
