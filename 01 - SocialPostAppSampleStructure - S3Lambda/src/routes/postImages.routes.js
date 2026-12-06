@@ -1,0 +1,232 @@
+// postImages.routes.js — attach / list / detach images on a post.
+//
+// Framework-free handlers: each takes a plain input object and
+// returns { status, body } — no Express, no res/next — so they are
+// testable with plain node, and the same handlers can be mounted on
+// Express later with a thin adapter. That mounting is the next step,
+// not this commit (see the README honest limit for Day 3).
+//
+// Auth mirrors POST /v1/posts/:id/images/upload-url
+// (src/routes/imageUpload.routes.js): only the post's owner can
+// attach or detach images (403 for anyone else); a missing post is
+// a 404 via Post.findByIdOrFail. Listing a post's images is a
+// public read, like reading the post itself, so it needs no owner
+// check — but it still 404s for an unknown post.
+//
+// The post lookup is injectable (deps.findPost) so tests can pass a
+// stub; by default it uses the real Post model, required lazily so
+// importing this module never pulls in Mongoose. The image store is
+// likewise injectable (deps.store); by default the module default
+// store from src/services/postImages.js is used. The bucket and
+// region are injectable too (deps.bucket / deps.region) and
+// otherwise come from S3_UPLOADS_BUCKET / AWS_REGION, the same
+// variables the upload-url route uses.
+//
+// Endpoints these handlers will serve once mounted:
+//   POST   /v1/posts/:id/images        { imageKey, contentType, fileSizeBytes }
+//   GET    /v1/posts/:id/images
+//   DELETE /v1/posts/:id/images        { imageKey }
+
+const { buildImageUrl, getDefaultStore } = require('../services/postImages');
+
+const DEFAULT_REGION = 'ap-southeast-2';
+
+// The real post lookup, used when no findPost is injected. Lazy
+// require: importing this module must not pull in Mongoose.
+function defaultFindPost(postId) {
+  const Post = require('../models/post.model');
+  return Post.findByIdOrFail(postId);
+}
+
+function isOwner(post, userId) {
+  return Boolean(post && post.user && post.user.toString() === userId);
+}
+
+function errorBody(error) {
+  const status =
+    error && Number.isInteger(error.statusCode) ? error.statusCode : 500;
+  return {
+    status,
+    body: { success: false, error: error ? error.message : 'Unknown error' },
+  };
+}
+
+function notFound(postId) {
+  return {
+    status: 404,
+    body: { success: false, error: `Post ${postId} is not found` },
+  };
+}
+
+function forbidden(action) {
+  return {
+    status: 403,
+    body: {
+      success: false,
+      error: `You do not have permission to ${action} images on this post`,
+    },
+  };
+}
+
+function badRequest(message) {
+  return { status: 400, body: { success: false, error: message } };
+}
+
+// Attach one uploaded image to a post. The client sends the S3 key
+// it uploaded with the Day 1 form, plus the content type and size
+// it declared for that upload — the service re-checks both against
+// the key, so a lying client cannot attach a key it never uploaded.
+//   input: { postId, userId, imageKey, meta: { contentType, fileSizeBytes } }
+//   200 { success: true, data: { image, coverReplaced } }
+//   400 bad key / bad meta, 403 non-owner, 404 unknown post,
+//   409 key already attached to this post.
+async function attachPostImage(input = {}, deps = {}) {
+  const { postId, userId, imageKey, meta } = input;
+  const store = deps.store || getDefaultStore();
+  const findPost = deps.findPost || defaultFindPost;
+  const bucket = deps.bucket || process.env.S3_UPLOADS_BUCKET;
+  const region = deps.region || process.env.AWS_REGION || DEFAULT_REGION;
+  try {
+    if (!postId || typeof postId !== 'string') {
+      return badRequest('postId is required');
+    }
+    const post = await findPost(postId);
+    if (!post) {
+      return notFound(postId);
+    }
+    if (!isOwner(post, userId)) {
+      return forbidden('add');
+    }
+    if (
+      !meta ||
+      typeof meta.contentType !== 'string' ||
+      typeof meta.fileSizeBytes !== 'number'
+    ) {
+      return badRequest('contentType and fileSizeBytes are required');
+    }
+    const result = store.attachImage(postId, imageKey, meta);
+    if (!result.ok) {
+      const status = result.reason === 'duplicate-image' ? 409 : 400;
+      return {
+        status,
+        body: { success: false, error: result.message, reason: result.reason },
+      };
+    }
+    const image = {
+      ...result.image,
+      url: bucket ? buildImageUrl(bucket, region, imageKey) : null,
+    };
+    return {
+      status: 200,
+      body: {
+        success: true,
+        data: { image, coverReplaced: result.coverReplaced },
+      },
+    };
+  } catch (error) {
+    return errorBody(error);
+  }
+}
+
+// List a post's images, cover first. Public read — no owner check.
+//   input: { postId }
+//   200 { success: true, data: { postId, cover, images } }
+//   404 unknown post. Each image carries its public S3 url, or
+//   null when S3_UPLOADS_BUCKET is not configured.
+async function listPostImages(input = {}, deps = {}) {
+  const { postId } = input;
+  const store = deps.store || getDefaultStore();
+  const findPost = deps.findPost || defaultFindPost;
+  const bucket = deps.bucket || process.env.S3_UPLOADS_BUCKET;
+  const region = deps.region || process.env.AWS_REGION || DEFAULT_REGION;
+  try {
+    if (!postId || typeof postId !== 'string') {
+      return badRequest('postId is required');
+    }
+    const post = await findPost(postId);
+    if (!post) {
+      return notFound(postId);
+    }
+    const result = store.listImages(postId);
+    if (!result.ok) {
+      return badRequest(result.message);
+    }
+    const withUrls = (image) => ({
+      ...image,
+      url: bucket ? buildImageUrl(bucket, region, image.imageKey) : null,
+    });
+    return {
+      status: 200,
+      body: {
+        success: true,
+        data: {
+          postId,
+          cover: result.cover ? withUrls(result.cover) : null,
+          images: result.images.map(withUrls),
+        },
+      },
+    };
+  } catch (error) {
+    return errorBody(error);
+  }
+}
+
+// Detach an image from a post. Owner only; detaching the cover
+// promotes the newest remaining image (see the service).
+//   input: { postId, userId, imageKey }
+//   200 { success: true, data: { detached, newCover } }
+//   400 missing imageKey, 403 non-owner, 404 unknown post or
+//   image not attached to this post.
+async function detachPostImage(input = {}, deps = {}) {
+  const { postId, userId, imageKey } = input;
+  const store = deps.store || getDefaultStore();
+  const findPost = deps.findPost || defaultFindPost;
+  const bucket = deps.bucket || process.env.S3_UPLOADS_BUCKET;
+  const region = deps.region || process.env.AWS_REGION || DEFAULT_REGION;
+  try {
+    if (!postId || typeof postId !== 'string') {
+      return badRequest('postId is required');
+    }
+    if (!imageKey || typeof imageKey !== 'string') {
+      return badRequest('imageKey is required');
+    }
+    const post = await findPost(postId);
+    if (!post) {
+      return notFound(postId);
+    }
+    if (!isOwner(post, userId)) {
+      return forbidden('remove');
+    }
+    const result = store.detachImage(postId, imageKey);
+    if (!result.ok) {
+      const status = result.reason === 'not-found' ? 404 : 400;
+      return {
+        status,
+        body: { success: false, error: result.message, reason: result.reason },
+      };
+    }
+    const withUrl = (image) => ({
+      ...image,
+      url: bucket ? buildImageUrl(bucket, region, image.imageKey) : null,
+    });
+    return {
+      status: 200,
+      body: {
+        success: true,
+        data: {
+          detached: withUrl(result.detached),
+          newCover: result.newCover ? withUrl(result.newCover) : null,
+        },
+      },
+    };
+  } catch (error) {
+    return errorBody(error);
+  }
+}
+
+module.exports = {
+  attachPostImage,
+  listPostImages,
+  detachPostImage,
+  defaultFindPost,
+};
