@@ -6,7 +6,7 @@ A Node.js social media application built with Express.js, featuring user authent
 
 - 🔐 User authentication with JWT
 - 📝 Create, read, update, delete posts
-- 🖼️ S3 image uploads for posts — presigned URLs + upload rules, SigV4-signed when configured (new, 2026-12-05)
+- 🖼️ S3 image uploads for posts — presigned URLs + upload rules, SigV4-signed when configured (new, 2026-12-05); uploaded images attach to a post with one cover image (new, 2026-12-07)
 - 🛡️ Security middleware (Helmet, CORS, Rate Limiting)
 - 📊 Request logging with Morgan and Winston
 - ✅ Input validation with Joi
@@ -160,6 +160,38 @@ The browser then posts the file straight to `url` with `fields` as the form fiel
 
 **Honest limit:** the form is now signed (`signed: true`, with a real `X-Amz-Signature`) whenever `AWS_SECRET_ACCESS_KEY` is set — the signer is `src/services/signer.js`, a node:crypto-only SigV4 HMAC chain with no new dependency, and its output was cross-checked against botocore's `generate_presigned_post` with the AWS docs' fake credentials: identical signatures for the same policy. But no real S3 upload has been attempted and no bucket has been created in this environment — there are no real AWS credentials here — so the end-to-end upload against real S3 is still unproven. That is Day 2's remaining gap, not a claim.
 
+### Attaching an uploaded image to a post (new, 2026-12-07)
+
+Once the browser has uploaded the file to S3 with the form above, it tells the API which S3 key belongs to which post:
+
+- `POST /v1/posts/:id/images` — attach an image (auth required, post owner only). Body: `{ "imageKey": "posts/<userId>/<uuid>.jpg", "contentType": "image/jpeg", "fileSizeBytes": 204800 }`. The key must be one the upload flow produced (`posts/<userId>/<uuid>.<ext>`, ext jpg/jpeg/png/webp/gif); the content type must match the key's extension and the size must be within 10 MB, or the attach is rejected. The new image becomes the post's cover; the previous cover stays on as a gallery image. Attaching the same key twice is a 409.
+- `GET /v1/posts/:id/images` — list a post's images, cover first, each with its public S3 URL. Public read, like reading the post itself.
+- `DELETE /v1/posts/:id/images` — detach an image (auth required, post owner only). Body: `{ "imageKey": "posts/<userId>/<uuid>.jpg" }`. Detaching the cover promotes the most recently attached remaining image to cover.
+
+Response shape (attach, 200):
+
+```json
+{
+  "success": true,
+  "data": {
+    "image": {
+      "postId": "507f1f77bcf86cd799439011",
+      "imageKey": "posts/507f1f77bcf86cd799439011/11111111-2222-3333-4444-555555555555.jpg",
+      "contentType": "image/jpeg",
+      "fileSizeBytes": 204800,
+      "isCover": true,
+      "attachedAt": "2026-12-07T07:00:00.000Z",
+      "url": "https://socialpost-uploads-test.s3.ap-southeast-2.amazonaws.com/posts/507f1f77bcf86cd799439011/11111111-2222-3333-4444-555555555555.jpg"
+    },
+    "coverReplaced": false
+  }
+}
+```
+
+Errors: 401 without a token, 403 when the post belongs to someone else, 404 for an unknown post (or an image that is not attached, on detach), 400 for a bad key or bad meta, 409 for a duplicate attach.
+
+**Honest limit (Day 3):** the attach, list and detach handlers (`src/routes/postImages.routes.js`) are framework-free functions that return `{ status, body }` — they are tested, but they are **not yet mounted on the Express router**, so the three endpoints above do not answer HTTP requests yet; mounting them is the next step. The image store (`src/services/postImages.js`) is in-memory with a local-JSON round-trip (`toJSON` / `fromJSON`) — it is not a database, so a Lambda restart loses the attachments. And as with Days 1–2, no real S3 bucket exists in this environment, so no real upload or attach against real S3 has been proven.
+
 ### Users
 
 - `GET /api/users/profile` - Get user profile (auth required)
@@ -173,7 +205,7 @@ src/
 ├── middleware/         # Custom middleware
 ├── models/            # Mongoose models
 ├── routes/            # Express routes
-├── services/          # Business logic (imageUpload.js — S3 upload forms; signer.js — SigV4 signing)
+├── services/          # Business logic (imageUpload.js — S3 upload forms; signer.js — SigV4 signing; postImages.js — attach/list/detach post images, in-memory store)
 ├── utils/             # Utility functions
 ├── config/            # Configuration files
 └── index.js           # Application entry point
@@ -214,6 +246,8 @@ The application includes comprehensive test suites:
 
 The image-upload tests (`tests/imageUpload.test.js`, 25 tests) are pure: the service functions and the route handler are tested with a mocked Post model, so they need no database, no network and no AWS credentials. The repo jest preset still starts its in-memory Mongo for the suite, so run them with the same env the other tests need.
 
+The post-image tests (`tests/postImages.test.js`, 31 tests) are pure in the same way: the store, the key validation, the URL builder and the three framework-free route handlers are tested with an injected `findPost` stub, so they need no database, no network and no AWS credentials. The same cases were also verified with plain `node --test` (no node_modules in the prep environment, so Jest itself could not run there).
+
 ## Deployment
 
 ### Serverless (AWS Lambda)
@@ -248,13 +282,27 @@ For traditional hosting platforms:
 2. Ensure MongoDB connection
 3. Run `npm start` or use PM2 for production
 
-## S3 image uploads — build plan (new case, 2 of 5)
+## 2026-12-07 — Day 3: attach image to post
+
+Days 1–2 ended with a signed upload form and a file in S3 that nothing pointed at. Day 3 closes that loop: the client sends the S3 key back to the API, the API checks the key is one the upload flow actually produced and records it against the post.
+
+**What changed**
+
+- `src/services/postImages.js` (new) — an in-memory post-image store with a local-JSON round-trip (`toJSON` / `fromJSON`). `attachImage(postId, imageKey, meta)` validates the post id, the key and the meta: the key must match `posts/<userId>/<uuid>.<ext>` with ext jpg/jpeg/png/webp/gif (the exact shape the Day 1 builder makes), the content type must match the key's extension, and the size must be within 10 MB. One cover per post: the newest attach becomes the cover, the old cover stays as a gallery image; detaching the cover promotes the newest remaining image. `listImages(postId)` returns the cover first, then the gallery in attach order. `buildImageUrl(bucket, region, key)` is the pure public-URL builder (`https://<bucket>.s3.<region>.amazonaws.com/<key>`, region defaulting to ap-southeast-2).
+- `src/routes/postImages.routes.js` (new) — framework-free handlers `attachPostImage`, `listPostImages`, `detachPostImage`, each taking a plain input object and returning `{ status, body }`. Owner-only attach/detach (403 otherwise), 404 for an unknown post, 400 for a bad key or meta, 409 for a duplicate attach. The post lookup is injectable (`deps.findPost`, defaulting to the real `Post.findByIdOrFail` via a lazy require so importing the module never pulls in Mongoose); the store, bucket and region are injectable the same way.
+- `tests/postImages.test.js` (new, 31 tests) — key parsing and validation, cover replacement and promotion, detach, the JSON round-trip, URL building, and all three handlers including the 403/404/409 paths.
+
+**End-to-end flow for the app owner:** the browser asks `POST /v1/posts/:id/images/upload-url` for a form, uploads the file straight to S3, then calls `POST /v1/posts/:id/images` with the returned key; the post's images are then listed with `GET /v1/posts/:id/images`, cover first, each with its public URL.
+
+**Honest limit:** the three handlers are tested but not yet mounted on the Express router, so the endpoints do not answer HTTP yet — mounting them is the next step. The store is in-memory (local JSON only), so a Lambda restart loses attachments. No real S3 bucket exists in this environment, so no real upload or attach against real S3 has been proven. The attach gate (10 MB, gif allowed) is deliberately wider than the Day 1 upload form (5 MB, jpg/png/webp only) — the form stays the strict gate for new uploads.
+
+## S3 image uploads — build plan (new case, 3 of 5)
 
 Day 1 (done 2026-12-05): presigned URLs + upload rules — `src/services/imageUpload.js` (pure policy/key/form builder, no AWS SDK), `src/routes/imageUpload.routes.js` (`POST /v1/posts/:id/images/upload-url`, owner-only), 16 tests. The form is unsigned until the signer is wired — see the honest limit above.
 
 Day 2 (done 2026-12-06): wire the SigV4 signer — `src/services/signer.js` (new, node:crypto only, no new dependency and no AWS SDK, despite the original plan naming `@aws-sdk/s3-presigned-post`; the HMAC chain is short enough to own directly and it keeps the repo dependency-free), the route now passes `createSignerFromEnv()` into `buildUpload`, 9 new tests (25 total). The signature was cross-checked against botocore's `generate_presigned_post` with the AWS docs' fake credentials — botocore, a from-scratch Python hashlib chain, and `signer.js` all produced the identical signature for the same policy. Still unproven: a real upload to a real bucket (no real credentials in this environment).
 
-Day 3: attach the uploaded image to the post — store the S3 key on the Post model, return the image URL when a post is read, list a post's images.
+Day 3 (done 2026-12-07): attach the uploaded image to the post — `src/services/postImages.js` (in-memory store, key validation, one cover per post, `buildImageUrl`), `src/routes/postImages.routes.js` (framework-free attach/list/detach handlers returning `{ status, body }`), 31 tests. Honest limit: the handlers are not yet mounted on the Express router and the store is in-memory only (local JSON), so the endpoints do not answer HTTP yet and a restart loses attachments.
 
 Day 4: cleanup + delete — deleting a post deletes its images from S3, and a scheduled sweep removes orphaned keys (uploaded but never attached).
 
