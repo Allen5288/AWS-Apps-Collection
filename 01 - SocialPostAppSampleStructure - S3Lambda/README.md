@@ -190,7 +190,7 @@ Response shape (attach, 200):
 
 Errors: 401 without a token, 403 when the post belongs to someone else, 404 for an unknown post (or an image that is not attached, on detach), 400 for a bad key or bad meta, 409 for a duplicate attach.
 
-**Honest limit (Day 3):** the attach, list and detach handlers (`src/routes/postImages.routes.js`) are framework-free functions that return `{ status, body }` — they are tested, but they are **not yet mounted on the Express router**, so the three endpoints above do not answer HTTP requests yet; mounting them is the next step. The image store (`src/services/postImages.js`) is in-memory with a local-JSON round-trip (`toJSON` / `fromJSON`) — it is not a database, so a Lambda restart loses the attachments. And as with Days 1–2, no real S3 bucket exists in this environment, so no real upload or attach against real S3 has been proven.
+**Honest limit (Day 3, closed Day 4):** the attach, list and detach handlers (`src/routes/postImages.routes.js`) are framework-free functions that return `{ status, body }` — they were tested on Day 3 but not mounted on the Express router, so the three endpoints above did not answer HTTP requests yet. Mounting them was Day 4 (2026-12-08, see below) and they now answer over HTTP. What is still true: the image store (`src/services/postImages.js`) is in-memory with a local-JSON round-trip (`toJSON` / `fromJSON`) — it is not a database, so a Lambda restart loses the attachments. And as with Days 1–2, no real S3 bucket exists in this environment, so no real upload or attach against real S3 has been proven.
 
 ### Users
 
@@ -248,6 +248,8 @@ The image-upload tests (`tests/imageUpload.test.js`, 25 tests) are pure: the ser
 
 The post-image tests (`tests/postImages.test.js`, 31 tests) are pure in the same way: the store, the key validation, the URL builder and the three framework-free route handlers are tested with an injected `findPost` stub, so they need no database, no network and no AWS credentials. The same cases were also verified with plain `node --test` (no node_modules in the prep environment, so Jest itself could not run there).
 
+The router tests (`tests/postImagesRouter.test.js`, 14 tests) drive the mounted routes over real HTTP with supertest: a fake auth guard (Bearer token stands in for a JWT, so no secret is needed), a stub post lookup and a fresh in-memory store per test, covering attach/list/detach through the Express adapter — 200s, cover replacement and promotion, 401/403/404/409 paths, and a walk of the real v1 router stack proving both image routers are mounted under `/posts`. They were likewise verified with plain `node --test` using stubbed `express`/middleware modules, since Jest could not run without node_modules in the prep environment.
+
 ## Deployment
 
 ### Serverless (AWS Lambda)
@@ -294,19 +296,33 @@ Days 1–2 ended with a signed upload form and a file in S3 that nothing pointed
 
 **End-to-end flow for the app owner:** the browser asks `POST /v1/posts/:id/images/upload-url` for a form, uploads the file straight to S3, then calls `POST /v1/posts/:id/images` with the returned key; the post's images are then listed with `GET /v1/posts/:id/images`, cover first, each with its public URL.
 
-**Honest limit:** the three handlers are tested but not yet mounted on the Express router, so the endpoints do not answer HTTP yet — mounting them is the next step. The store is in-memory (local JSON only), so a Lambda restart loses attachments. No real S3 bucket exists in this environment, so no real upload or attach against real S3 has been proven. The attach gate (10 MB, gif allowed) is deliberately wider than the Day 1 upload form (5 MB, jpg/png/webp only) — the form stays the strict gate for new uploads.
+**Honest limit:** the three handlers were tested on Day 3 but not mounted on the Express router, so the endpoints did not answer HTTP yet — mounting them was Day 4 (2026-12-08). The store is in-memory (local JSON only), so a Lambda restart loses attachments. No real S3 bucket exists in this environment, so no real upload or attach against real S3 has been proven. The attach gate (10 MB, gif allowed) is deliberately wider than the Day 1 upload form (5 MB, jpg/png/webp only) — the form stays the strict gate for new uploads.
 
-## S3 image uploads — build plan (new case, 3 of 5)
+## 2026-12-08 — Day 4: mount the image routes on Express
+
+Days 1–3 built the upload form, the SigV4 signer and the attach/list/detach handlers — but only the upload-url route was actually mounted, so asking the API for a post's images over HTTP answered nothing. Day 4 wires the handlers into the app.
+
+**What changed**
+
+- `src/routes/postImages.routes.js` — a thin Express adapter plus a `createPostImagesRouter(deps)` factory. The adapter only translates: Express request in, the handler's `{ status, body }` out via `res.status().json()`. The handlers themselves are untouched. Auth and the `:id` check stay in the normal middleware chain (`authGuardMiddleware`, then `validateObjectId('id')`), the same pair the upload-url route uses: attach and detach need a token and the post owner (401/403), listing is a public read with no guard, like reading the post itself. The factory takes the same injectable deps as the handlers (`findPost`, `store`, `bucket`, `region`) plus an injectable `authGuard`, so tests can mount the router on a real Express app with stubs and drive it over HTTP — no database, no JWT secret, no AWS credentials.
+- `src/routes/index.js` — mounts the new router under `/posts` with `v1Router.use('/posts', createPostImagesRouter())`, next to the already-mounted upload-url router. No path conflicts: the post router has no `/:id/images` routes, and `POST /:id/images/upload-url` is a different path from `POST /:id/images`. The factory is called with no arguments, so it uses the real guard, the real `Post.findByIdOrFail` lookup and the shared default store.
+- `tests/postImagesRouter.test.js` (new, 14 tests) — the mounted routes driven over real HTTP with supertest: attach returning the cover with its public S3 URL, cover replacement and promotion through attach/detach, the 401/403/404/409 paths, public listing with no token, and a walk of the real v1 router stack proving both image routers are mounted under `/posts`.
+
+**Why a factory, not a router built at require time:** the Day 3 module must stay importable without Express or Mongoose — its tests import it in plain node. Express, the guard and the ObjectId validator are required lazily inside the factory, so importing the module still pulls in only the pure service.
+
+**Honest limit:** the endpoints now answer HTTP, but the store is still in-memory (a Lambda restart loses attachments) and no real S3 bucket exists here, so no real upload or attach against real S3 has been proven. One gap the mounting surfaced: the attach validation checks the key's shape, not that the key's `userId` segment matches the post owner — a well-formed key from another user's folder would attach. That check belongs with the Day 5 cleanup work, not the mounting.
+
+## S3 image uploads — build plan (new case, 4 of 5)
 
 Day 1 (done 2026-12-05): presigned URLs + upload rules — `src/services/imageUpload.js` (pure policy/key/form builder, no AWS SDK), `src/routes/imageUpload.routes.js` (`POST /v1/posts/:id/images/upload-url`, owner-only), 16 tests. The form is unsigned until the signer is wired — see the honest limit above.
 
 Day 2 (done 2026-12-06): wire the SigV4 signer — `src/services/signer.js` (new, node:crypto only, no new dependency and no AWS SDK, despite the original plan naming `@aws-sdk/s3-presigned-post`; the HMAC chain is short enough to own directly and it keeps the repo dependency-free), the route now passes `createSignerFromEnv()` into `buildUpload`, 9 new tests (25 total). The signature was cross-checked against botocore's `generate_presigned_post` with the AWS docs' fake credentials — botocore, a from-scratch Python hashlib chain, and `signer.js` all produced the identical signature for the same policy. Still unproven: a real upload to a real bucket (no real credentials in this environment).
 
-Day 3 (done 2026-12-07): attach the uploaded image to the post — `src/services/postImages.js` (in-memory store, key validation, one cover per post, `buildImageUrl`), `src/routes/postImages.routes.js` (framework-free attach/list/detach handlers returning `{ status, body }`), 31 tests. Honest limit: the handlers are not yet mounted on the Express router and the store is in-memory only (local JSON), so the endpoints do not answer HTTP yet and a restart loses attachments.
+Day 3 (done 2026-12-07): attach the uploaded image to the post — `src/services/postImages.js` (in-memory store, key validation, one cover per post, `buildImageUrl`), `src/routes/postImages.routes.js` (framework-free attach/list/detach handlers returning `{ status, body }`), 31 tests. Honest limit: the handlers were not yet mounted on the Express router and the store is in-memory only (local JSON), so the endpoints did not answer HTTP yet and a restart loses attachments.
 
-Day 4: cleanup + delete — deleting a post deletes its images from S3, and a scheduled sweep removes orphaned keys (uploaded but never attached).
+Day 4 (done 2026-12-08): mount the image routes on Express — `createPostImagesRouter(deps)` factory + thin `{ status, body }` adapter in `src/routes/postImages.routes.js`, mounted in `src/routes/index.js` under `/posts` next to the already-mounted upload-url router; 14 new router tests over real HTTP with supertest (fake guard, stub post lookup, fresh store). The three endpoints now answer HTTP. Still open: in-memory store, no real S3 proven, and the attach check does not yet verify the key's userId segment matches the post owner.
 
-Day 5: deploy notes + cost — the uploads bucket and IAM policy in `serverless.yml`, least-privilege permissions for the Lambda role, and the real cost of storage + requests at small scale.
+Day 5: cleanup + delete — deleting a post deletes its images from S3, a scheduled sweep removes orphaned keys (uploaded but never attached), and the key userId check from Day 4; plus deploy notes + cost — the uploads bucket and IAM policy in `serverless.yml`, least-privilege permissions for the Lambda role, and the real cost of storage + requests at small scale.
 
 ## Contributing
 
