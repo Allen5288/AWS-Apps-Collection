@@ -13,6 +13,10 @@
 //
 // The same cases were verified with plain node --test in this
 // environment (no node_modules here, so Jest itself could not run).
+//
+// Day 5 (2026-12-09) adds the owner check — the key's userId
+// segment must match the post owner — and removePost, tested in
+// the describes at the end of this file.
 const {
   MAX_IMAGE_SIZE_BYTES,
   parseImageKey,
@@ -40,6 +44,11 @@ const KEY_JPG = `posts/${OWNER_ID}/11111111-2222-3333-4444-555555555555.jpg`;
 const KEY_PNG = `posts/${OWNER_ID}/22222222-3333-4444-5555-666666666666.png`;
 const KEY_WEBP = `posts/${OWNER_ID}/33333333-4444-5555-6666-777777777777.webp`;
 const KEY_GIF = `posts/${OWNER_ID}/44444444-5555-6666-7777-888888888888.gif`;
+// A well-formed key from another user's folder — the Day 5 owner
+// check must refuse it.
+const KEY_OTHER_USER = `posts/${OTHER_ID}/55555555-6666-7777-8888-999999999999.jpg`;
+// A key with the userId segment missing entirely.
+const KEY_NO_USER = 'posts/11111111-2222-3333-4444-555555555555.jpg';
 const META_JPEG = { contentType: 'image/jpeg', fileSizeBytes: 204800 };
 const META_PNG = { contentType: 'image/png', fileSizeBytes: 512000 };
 const META_WEBP = { contentType: 'image/webp', fileSizeBytes: 102400 };
@@ -416,5 +425,144 @@ describe('post image route handlers', () => {
     );
     expect(result.status).toBe(403);
     expect(store.listImages(POST_ID).images).toHaveLength(1);
+  });
+});
+
+// --- Day 5 (2026-12-09): owner check and removePost ---------------------
+
+describe('validateAttach owner check', () => {
+  it('accepts a key whose userId segment matches the owner', () => {
+    const result = validateAttach({
+      postId: POST_ID,
+      imageKey: KEY_JPG,
+      meta: META_JPEG,
+      ownerUserId: OWNER_ID,
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it('rejects a well-formed key from another user folder', () => {
+    const result = validateAttach({
+      postId: POST_ID,
+      imageKey: KEY_OTHER_USER,
+      meta: META_JPEG,
+      ownerUserId: OWNER_ID,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('key-owner-mismatch');
+  });
+
+  it('does not check the owner when no ownerUserId is given', () => {
+    // Backwards compatible: callers without an owner context keep
+    // the Day 3 behaviour. The route always passes the owner.
+    const result = validateAttach({
+      postId: POST_ID,
+      imageKey: KEY_OTHER_USER,
+      meta: META_JPEG,
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it('rejects a non-string ownerUserId', () => {
+    const result = validateAttach({
+      postId: POST_ID,
+      imageKey: KEY_JPG,
+      meta: META_JPEG,
+      ownerUserId: 42,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('invalid-request');
+  });
+});
+
+describe('post image store — owner check and removePost', () => {
+  let store;
+
+  beforeEach(() => {
+    store = createPostImageStore();
+  });
+
+  it('attaches when the key owner matches the given owner', () => {
+    const result = store.attachImage(POST_ID, KEY_JPG, META_JPEG, {
+      ownerUserId: OWNER_ID,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.image.imageKey).toBe(KEY_JPG);
+  });
+
+  it('refuses a key from another user folder and stores nothing', () => {
+    const result = store.attachImage(POST_ID, KEY_OTHER_USER, META_JPEG, {
+      ownerUserId: OWNER_ID,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('key-owner-mismatch');
+    expect(store.listImages(POST_ID).images).toEqual([]);
+  });
+
+  it('removePost drops all of a post records and returns them', () => {
+    store.attachImage(POST_ID, KEY_JPG, META_JPEG);
+    store.attachImage(POST_ID, KEY_PNG, META_PNG);
+    const removed = store.removePost(POST_ID);
+    expect(removed.ok).toBe(true);
+    expect(removed.removed.map((image) => image.imageKey)).toEqual([
+      KEY_JPG,
+      KEY_PNG,
+    ]);
+    expect(store.listImages(POST_ID).images).toEqual([]);
+  });
+
+  it('removePost on a post with no images removes nothing', () => {
+    const removed = store.removePost(POST_ID);
+    expect(removed.ok).toBe(true);
+    expect(removed.removed).toEqual([]);
+    expect(store.removePost('   ').ok).toBe(false);
+  });
+});
+
+describe('post image route handlers — owner check', () => {
+  let store;
+
+  function findPost(postId) {
+    if (postId === POST_ID) {
+      return { user: { toString: () => OWNER_ID } };
+    }
+    return null;
+  }
+
+  function deps(overrides = {}) {
+    return { store, findPost, bucket: BUCKET, region: REGION, ...overrides };
+  }
+
+  beforeEach(() => {
+    store = createPostImageStore();
+  });
+
+  it('returns 400 when the key belongs to another user folder', async () => {
+    const result = await attachPostImage(
+      {
+        postId: POST_ID,
+        userId: OWNER_ID,
+        imageKey: KEY_OTHER_USER,
+        meta: META_JPEG,
+      },
+      deps()
+    );
+    expect(result.status).toBe(400);
+    expect(result.body.reason).toBe('key-owner-mismatch');
+    expect(store.listImages(POST_ID).images).toEqual([]);
+  });
+
+  it('returns 400 when the key has no userId segment', async () => {
+    const result = await attachPostImage(
+      {
+        postId: POST_ID,
+        userId: OWNER_ID,
+        imageKey: KEY_NO_USER,
+        meta: META_JPEG,
+      },
+      deps()
+    );
+    expect(result.status).toBe(400);
+    expect(result.body.reason).toBe('invalid-image-key');
   });
 });

@@ -33,6 +33,18 @@
 // it leaves room for a future upload flow that accepts GIFs without
 // changing this module.
 //
+// Day 5 (2026-12-09) closes the gap the Day 4 mounting surfaced:
+// the shape check alone could not tell whose upload a key was, so
+// a well-formed key from another user's folder would attach.
+// validateAttach now also takes the post owner's id, and when it
+// is given, the key's userId segment must match it — otherwise the
+// attach is rejected with reason key-owner-mismatch. The route
+// passes the owner it already verified, so the check is a second,
+// independent gate, not a replacement for the owner check in the
+// handler. Day 5 also adds removePost: deleting a post drops all
+// its image records at once, which is what
+// src/services/postImageCleanup.js calls after the post is gone.
+//
 // This module is pure: no database, no network, no AWS credentials
 // and no AWS SDK. Everything is testable with plain node.
 
@@ -91,11 +103,14 @@ function parseImageKey(imageKey) {
 // string, the key must be a real upload key (see parseImageKey),
 // and the meta — when given — must agree with the key: the content
 // type must match the key's extension, and the declared size must
-// be a positive number within the 10 MB limit. Returns
+// be a positive number within the 10 MB limit. When ownerUserId is
+// given (Day 5), the key's userId segment must also be that owner:
+// a well-formed key from another user's folder is rejected with
+// reason key-owner-mismatch. Returns
 // { ok: true, extension, contentType } or
 // { ok: false, reason, message } — the route turns the failure
 // into a 400 with the message.
-function validateAttach({ postId, imageKey, meta = {} } = {}) {
+function validateAttach({ postId, imageKey, meta = {}, ownerUserId } = {}) {
   if (!postId || typeof postId !== 'string' || postId.trim().length === 0) {
     return {
       ok: false,
@@ -106,6 +121,28 @@ function validateAttach({ postId, imageKey, meta = {} } = {}) {
   const parsed = parseImageKey(imageKey);
   if (!parsed.ok) {
     return parsed;
+  }
+  // Day 5: the key's userId segment must be the post owner. The
+  // shape check alone cannot tell whose upload a key is — the
+  // builder makes the same shape for every user — so without this
+  // a caller could attach another user's uploaded file to their
+  // own post. The check only runs when the caller passes the
+  // owner; the route always does.
+  if (ownerUserId !== undefined && ownerUserId !== null) {
+    if (typeof ownerUserId !== 'string' || ownerUserId.trim().length === 0) {
+      return {
+        ok: false,
+        reason: 'invalid-request',
+        message: 'ownerUserId must be a non-empty string',
+      };
+    }
+    if (parsed.userId !== ownerUserId) {
+      return {
+        ok: false,
+        reason: 'key-owner-mismatch',
+        message: `imageKey belongs to user ${parsed.userId}, not the post owner`,
+      };
+    }
   }
   if (meta === null || typeof meta !== 'object' || Array.isArray(meta)) {
     return {
@@ -194,12 +231,20 @@ function createPostImageStore() {
   const byPost = new Map();
 
   // Attach an uploaded image to a post. The new image becomes the
-  // cover; the previous cover drops to the gallery. Returns
+  // cover; the previous cover drops to the gallery. options is
+  // optional: options.ownerUserId (Day 5) makes the key's userId
+  // segment match that owner, or the attach is rejected with
+  // reason key-owner-mismatch. Returns
   // { ok: true, image, coverReplaced } or the validation failure
   // from validateAttach, or { ok: false, reason: 'duplicate-image' }
   // when the key is already attached to this post.
-  function attachImage(postId, imageKey, meta = {}) {
-    const validation = validateAttach({ postId, imageKey, meta });
+  function attachImage(postId, imageKey, meta = {}, options = {}) {
+    const validation = validateAttach({
+      postId,
+      imageKey,
+      meta,
+      ownerUserId: options.ownerUserId,
+    });
     if (!validation.ok) {
       return validation;
     }
@@ -302,6 +347,32 @@ function createPostImageStore() {
     };
   }
 
+  // Drop every image record for a post at once and return the
+  // removed records (copies). Day 5: this is what the cleanup
+  // calls after a post is deleted — the post is gone, so its
+  // records go too, whether or not the S3 objects were deleted.
+  // An object whose S3 delete failed becomes an orphan the sweep
+  // picks up, instead of hiding behind a record for a post that
+  // no longer exists. A post with no images removes nothing.
+  // Returns { ok: true, removed } or the validation failure for
+  // a bad postId.
+  function removePost(postId) {
+    if (!postId || typeof postId !== 'string' || postId.trim().length === 0) {
+      return {
+        ok: false,
+        reason: 'invalid-request',
+        message: 'postId is required',
+      };
+    }
+    const images = byPost.get(postId);
+    if (!images) {
+      return { ok: true, removed: [] };
+    }
+    const removed = [...images.values()].map((image) => ({ ...image }));
+    byPost.delete(postId);
+    return { ok: true, removed };
+  }
+
   // Local-JSON round-trip: the whole store as plain data, so it can
   // be written to a file and read back without losing the cover.
   function toJSON() {
@@ -358,7 +429,7 @@ function createPostImageStore() {
     return { ok: true };
   }
 
-  return { attachImage, listImages, detachImage, toJSON, fromJSON };
+  return { attachImage, listImages, detachImage, removePost, toJSON, fromJSON };
 }
 
 // The shared store the routes use when no store is injected.
