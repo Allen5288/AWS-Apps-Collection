@@ -15,6 +15,15 @@
 // public read, like reading the post itself, so it needs no owner
 // check — but it still 404s for an unknown post.
 //
+// Day 5 (2026-12-09) closes the gap the Day 4 mounting surfaced:
+// attach used to check the key's shape only, so a well-formed key
+// from another user's folder would attach. The attach handler now
+// passes the verified owner into the store, and the store refuses
+// a key whose userId segment is not that owner (400,
+// key-owner-mismatch). Deleting a post now also cleans up its
+// images — see deletePostById in src/controllers/post.controller.js
+// and src/services/postImageCleanup.js.
+//
 // The post lookup is injectable (deps.findPost) so tests can pass a
 // stub; by default it uses the real Post model, required lazily so
 // importing this module never pulls in Mongoose. The image store is
@@ -78,9 +87,14 @@ function badRequest(message) {
 // it uploaded with the Day 1 form, plus the content type and size
 // it declared for that upload — the service re-checks both against
 // the key, so a lying client cannot attach a key it never uploaded.
+// Day 5: the key's userId segment must also be the post owner —
+// isOwner above already proved userId is the owner, so passing it
+// into the store ties the key to that same user, and a well-formed
+// key from another user's folder is a 400 (key-owner-mismatch).
 //   input: { postId, userId, imageKey, meta: { contentType, fileSizeBytes } }
 //   200 { success: true, data: { image, coverReplaced } }
-//   400 bad key / bad meta, 403 non-owner, 404 unknown post,
+//   400 bad key / bad meta / key from another user's folder,
+//   403 non-owner, 404 unknown post,
 //   409 key already attached to this post.
 async function attachPostImage(input = {}, deps = {}) {
   const { postId, userId, imageKey, meta } = input;
@@ -106,7 +120,9 @@ async function attachPostImage(input = {}, deps = {}) {
     ) {
       return badRequest('contentType and fileSizeBytes are required');
     }
-    const result = store.attachImage(postId, imageKey, meta);
+    const result = store.attachImage(postId, imageKey, meta, {
+      ownerUserId: userId,
+    });
     if (!result.ok) {
       const status = result.reason === 'duplicate-image' ? 409 : 400;
       return {
@@ -175,6 +191,9 @@ async function listPostImages(input = {}, deps = {}) {
 
 // Detach an image from a post. Owner only; detaching the cover
 // promotes the newest remaining image (see the service).
+// Detaching is record-only (Day 5): the S3 object stays in the
+// bucket and the orphan sweep removes it after the cutoff, so a
+// mistaken detach costs a re-attach, not a lost file.
 //   input: { postId, userId, imageKey }
 //   200 { success: true, data: { detached, newCover } }
 //   400 missing imageKey, 403 non-owner, 404 unknown post or
