@@ -17,6 +17,37 @@ provider:
   environment:
     DB_CONNECTION_STRING: ${env:DB_CONNECTION_STRING}
     JWT_SECRET: ${env:JWT_SECRET}
+    # Day 5 (2026-12-09): the uploads bucket for post images.
+    # S3_UPLOADS_BUCKET must be set at deploy time — the deploy
+    # fails without it, rather than silently deploying with a
+    # placeholder bucket. It must be a globally unique name (see
+    # README, "Deploying the image uploads"). AWS_REGION defaults
+    # to ap-southeast-2, the same region as this stack.
+    S3_UPLOADS_BUCKET: ${env:S3_UPLOADS_BUCKET}
+    AWS_REGION: ${env:AWS_REGION, 'ap-southeast-2'}
+  iam:
+    # Day 5 (2026-12-09): least-privilege S3 access for the Lambda
+    # execution role, scoped to the uploads bucket's posts/ prefix.
+    # The browser uploads straight to S3 with a presigned form, so
+    # the role needs PutObject for the form's signature to be
+    # accepted; DeleteObject and ListBucket are for the post-delete
+    # cleanup and the orphan sweep. Reads are public through the
+    # bucket policy (see README), not through this role, so there
+    # is deliberately no GetObject here.
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - s3:PutObject
+            - s3:DeleteObject
+          Resource: arn:aws:s3:::${env:S3_UPLOADS_BUCKET}/posts/*
+        - Effect: Allow
+          Action:
+            - s3:ListBucket
+          Resource: arn:aws:s3:::${env:S3_UPLOADS_BUCKET}
+          Condition:
+            StringLike:
+              s3:prefix: posts/*
 
 functions:
   app:
