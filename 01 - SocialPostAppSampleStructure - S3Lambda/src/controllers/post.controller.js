@@ -3,6 +3,14 @@ const NotFoundException = require('../exceptions/notFound.exception');
 const Hashtag = require('../models/hashtag.model');
 const Post = require('../models/post.model');
 const Like = require('../models/like.model');
+// Day 5 (2026-12-09): deleting a post cleans up its images —
+// the records are dropped from the shared image store and the S3
+// objects are deleted (see deletePostById). The logger is already
+// loaded at app start (morgan uses it), so importing it here adds
+// no new dependency.
+const { getDefaultStore } = require('../services/postImages');
+const { deletePostImages } = require('../services/postImageCleanup');
+const { logger } = require('../utils/logger');
 
 const createPost = async (req, res, next) => {
   try {
@@ -151,6 +159,33 @@ const deletePostById = async (req, res, next) => {
       }
     ).exec();
     await post.deleteOne();
+    // Day 5 (2026-12-09): a deleted post takes its images with
+    // it. The records are dropped from the shared image store and
+    // the S3 objects are deleted through the injected deleter —
+    // except no deleter is wired in this environment (no AWS SDK,
+    // no bucket), so the objects stay in the bucket and the orphan
+    // sweep removes them later. Cleanup never fails the delete:
+    // the post is already gone, so a cleanup failure is logged,
+    // not returned to the caller.
+    try {
+      const cleanup = await deletePostImages({
+        store: getDefaultStore(),
+        postId: post._id.toString(),
+      });
+      if (cleanup.s3Skipped && cleanup.detached.length > 0) {
+        logger.warn(
+          `Post ${post._id} deleted; ${cleanup.detached.length} image record(s) detached but the S3 objects were not deleted (no deleter configured) — the orphan sweep will remove them`
+        );
+      } else if (!cleanup.ok) {
+        logger.warn(
+          `Post ${post._id} deleted; ${cleanup.failedS3.length} image object(s) failed to delete from S3 — the orphan sweep will retry them`
+        );
+      }
+    } catch (cleanupError) {
+      logger.warn(
+        `Post ${post._id} deleted; image cleanup failed: ${cleanupError.message}`
+      );
+    }
     res.sendStatus(204);
   } catch (e) {
     next(e);
