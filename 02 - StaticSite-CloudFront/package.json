@@ -1,0 +1,1 @@
+{"description":"Static site on S3 + CloudFront (Origin Access Control). Day 1: CloudFormation template + deploy script + sample site.","engines":{"node":">=18"},"license":"ISC","name":"02-static-site-cloudfront","private":true,"scripts":{"test":"node --test tests/template.test.js"},"version":"1.0.0"}

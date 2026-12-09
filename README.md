@@ -63,6 +63,29 @@ A full-featured social media application built with modern web technologies and 
 
 ---
 
+### 02 - Static Site on S3 + CloudFront
+
+**Technology Stack**: CloudFormation, Amazon S3, Amazon CloudFront, AWS CLI
+**Architecture**: Static website hosted on a private S3 bucket, served worldwide through CloudFront with Origin Access Control (OAC)
+
+A small-business website (demo bakery) hosted as static files: no servers, no database, and a bill that stays inside the free tier at small scale.
+
+**Key Features**:
+
+- Private S3 bucket (Block Public Access on, versioning on) — nothing is public except through CloudFront
+- CloudFront distribution with OAC (SigV4) — the bucket only answers CloudFront
+- HTTPS redirect, compression, SPA-style 404 → index.html fallback
+- Deploy script: validate template, deploy stack, sync site, invalidate cache
+
+**AWS Services Used**:
+
+- Amazon S3 (Storage)
+- Amazon CloudFront (CDN)
+
+[📖 View Project Details](./02%20-%20StaticSite-CloudFront/README.md)
+
+---
+
 ## 🚀 Getting Started
 
 Each project contains its own detailed README with specific setup instructions. Generally, you'll need:
