@@ -15,7 +15,11 @@ content and the same stack serves it.
 ## Architecture
 
 ```
-Viewer --HTTPS--> CloudFront distribution (OAC, cache, redirect to HTTPS)
+Viewer --HTTPS--> Route 53 alias record (example.com.au)
+                      |
+                      v
+                  CloudFront distribution (OAC, cache, redirect to HTTPS)
+                  + ACM certificate (us-east-1, SNI, TLS 1.2)
                       |
                       | SigV4-signed origin fetch (OAC only)
                       v
@@ -35,6 +39,19 @@ Viewer --HTTPS--> CloudFront distribution (OAC, cache, redirect to HTTPS)
   cookies forwarded, `DefaultTTL` 1 day / `MaxTTL` 1 year. `PriceClass_All`
   by default; set the `PriceClass` parameter to `PriceClass_100` to serve
   from US/Canada/Europe edges only and cut cost.
+- **Custom domain (Day 2)** — an ACM certificate in **us-east-1** (the
+  only region CloudFront accepts certificates from) attached to the
+  distribution with SNI and TLS 1.2 minimum, and a Route 53 alias A record
+  pointing the domain at the distribution. The certificate lives in a
+  separate small stack (`cert.yaml`, deployed with `deploy-cert.sh`)
+  because a CloudFormation stack is single-region and the main stack runs
+  in `ap-southeast-2`. The distribution only takes the alias and the
+  certificate when *both* `DomainName` and `CertificateArn` are set —
+  CloudFront rejects an alias with the default certificate, so a domain
+  without a certificate is a no-op instead of a failed deploy. The hosted
+  zone is created by the main stack when no existing zone id is passed in;
+  pass `HostedZoneId` if the zone already exists (for example, an
+  apex-domain zone while the site is on `www`).
 - **SPA fallback** — S3 answers 403 for a missing key on a private bucket
   (and 404 for a missing object), so both return `/index.html` with a 200
   and a client-side router takes over. Delete the `CustomErrorResponses`
@@ -45,11 +62,14 @@ Viewer --HTTPS--> CloudFront distribution (OAC, cache, redirect to HTTPS)
 
 | File | What it is |
 |---|---|
-| `template.yaml` | CloudFormation template (plain CloudFormation, not SAM — there is no Lambda here, so a transform would add nothing). Bucket, OAC, distribution, bucket policy, outputs. |
+| `template.yaml` | CloudFormation template (plain CloudFormation, not SAM — there is no Lambda here, so a transform would add nothing). Bucket, OAC, distribution, bucket policy, Route 53 hosted zone + alias record, outputs. |
+| `cert.yaml` | Small separate template for the ACM certificate — deploy in us-east-1 only (see below). |
 | `deploy.sh` | Validates the template, deploys/updates the stack, syncs `site/`, creates a `/*` invalidation. |
+| `deploy-cert.sh` | Deploys `cert.yaml` in us-east-1 and waits for ACM DNS validation. |
 | `site/index.html` | Demo bakery page (fictional business, labelled as such). |
-| `tests/template.test.js` | 13 tests, Node built-in runner, no dependencies. |
-| `package.json` | `npm test` runs the suite with `node --test`. |
+| `tests/template.test.js` | 20 tests, Node built-in runner, no dependencies. |
+| `tests/cert.test.js` | 8 tests for `cert.yaml` + `deploy-cert.sh`. |
+| `package.json` | `npm test` runs both suites with `node --test`. |
 
 ## Deploy
 
@@ -64,6 +84,42 @@ export BUCKET_PREFIX=wattle-crumb-site     # optional, this is the default
 The script prints the site URL when it finishes. The bucket name is
 `<prefix>-<account-id>-<region>` so it is globally unique without inventing
 a name by hand.
+
+### Custom domain (Day 2)
+
+A custom domain takes three runs, in this order — the certificate cannot
+live in the main stack, because CloudFront only accepts ACM certificates
+from us-east-1 and a CloudFormation stack is single-region:
+
+```bash
+# 1. Deploy the main stack with the domain. This creates the Route 53
+#    hosted zone (unless HOSTED_ZONE_ID names an existing one) and the
+#    alias A record. The alias exists before the certificate does, which
+#    is harmless, but HTTPS to the custom domain does not work yet.
+DOMAIN_NAME=www.example.com.au ./deploy.sh
+#    Note the HostedZoneId it prints.
+
+# 2. Issue the certificate in us-east-1. DNS validation records are
+#    created in the hosted zone automatically; the script waits until
+#    ACM reports the certificate validated (usually a few minutes).
+HOSTED_ZONE_ID=<id from step 1> DOMAIN_NAME=www.example.com.au ./deploy-cert.sh
+#    Note the CertificateArn it prints.
+
+# 3. Re-run the main deploy with the certificate ARN. This attaches the
+#    certificate to the distribution and switches the alias on.
+CERTIFICATE_ARN=<arn from step 2> DOMAIN_NAME=www.example.com.au ./deploy.sh
+```
+
+If the site should also answer on the apex domain (`example.com.au` as
+well as `www.example.com.au`), add it as a `SubjectAlternativeNames` entry
+in `cert.yaml` and create the apex zone yourself, passing its id as
+`HOSTED_ZONE_ID` — the stack only auto-creates a zone named exactly the
+domain, and only creates one alias record, for that domain.
+
+If you run step 1 with a domain but no certificate, `deploy.sh` tells you
+plainly that no certificate is attached yet and points you at
+`deploy-cert.sh` — the site keeps serving from the CloudFront domain
+until then.
 
 To remove everything:
 
@@ -89,6 +145,9 @@ Calculator before budgeting.
 | CloudFront data transfer out, Australia/NZ | First 1 TB / month free, then $0.114 / GB |
 | CloudFront HTTPS requests | First 10M / month free, then $0.0125 / 10,000 |
 | CloudFront invalidations | First 1,000 paths / month free, then $0.005 / path |
+| ACM public certificate | $0.00 — public certificates are free |
+| Route 53 hosted zone | $0.50 / month per zone |
+| Route 53 queries | First 1B queries / month $0.40 / million |
 
 Worked example — 10,000 visits a month, ~50 KB of page + assets each:
 
@@ -98,9 +157,13 @@ Worked example — 10,000 visits a month, ~50 KB of page + assets each:
 | Egress | 10,000 × 50 KB ≈ 0.5 GB, inside the 1 TB free tier | $0.00 |
 | Requests | ~10,000 HTTPS requests, inside the 10M free tier | $0.00 |
 | Invalidations | A handful of deploys × 1 path each, inside the 1,000 free | $0.00 |
+| Hosted zone | One Route 53 zone for the custom domain | $0.50 |
+| Certificate | ACM public certificate | $0.00 |
 
-Total ≈ **$0.00/month** at this size, inside the always-free CloudFront
-allowances (1 TB egress + 10M requests a month, not just the first year).
+Total ≈ **$0.00/month** without a custom domain, **$0.50/month** with one
+(the hosted zone is the only charge at this size), inside the always-free
+CloudFront allowances (1 TB egress + 10M requests a month, not just the
+first year).
 The bill only starts when traffic passes 1 TB/month — at that point egress
 dominates, and the price class is the lever: `PriceClass_100` avoids the
 pricier Australian edges (at the cost of extra latency for Sydney visitors,
@@ -114,10 +177,10 @@ in this environment (see below).
 
 ```bash
 npm test
-# or: node --test tests/template.test.js
+# or: node --test tests/template.test.js tests/cert.test.js
 ```
 
-13 tests, all passing. They parse `template.yaml` with a small hand-rolled
+28 tests, all passing. They parse `template.yaml` with a small hand-rolled
 YAML-subset parser in the test file (maps, lists, lists of maps, scalars;
 `!Ref`/`!Sub`/`!GetAtt` kept as strings) — no YAML dependency was added
 just for tests, and the parser throws instead of silently passing if the
@@ -126,12 +189,25 @@ private (all four Block Public Access settings on, no `Principal: "*"`
 anywhere), versioning is on, the OAC exists with SigV4 + always signing,
 the distribution has `index.html` as its default root object and an
 OAC-backed S3 origin, the cache behaviour redirects to HTTPS, the 403/404
-SPA fallback returns `/index.html` with a 200, all four outputs exist, and
+SPA fallback returns `/index.html` with a 200, all six outputs exist, and
 `deploy.sh` passes `bash -n`, runs the four AWS steps (validate, deploy,
-sync, invalidate) and contains no credentials. The `node --test tests/`
-directory form does not discover the file on Node 24 in this environment
-(it tries to load the directory as a module), so `npm test` names the file
-explicitly — that is a runner quirk, not a test failure.
+sync, invalidate) and contains no credentials. Day 2 adds: the new
+`CertificateArn` / `HostedZoneId` parameters default to empty, the
+`UseCustomDomain` condition requires domain *and* certificate together
+(CloudFront rejects an alias with the default certificate), the
+distribution attaches the ACM certificate with SNI + TLS 1.2 when set and
+falls back to the default certificate otherwise, the hosted zone is only
+created when no zone id is passed in, the alias A record points at the
+distribution using CloudFront's fixed hosted zone id `Z2FDTNDATAQYW2`,
+and `deploy.sh` passes the three new parameters, reads the new outputs and
+warns when a domain is set without a certificate. `cert.yaml` + 
+`deploy-cert.sh` are covered by `tests/cert.test.js` (8 tests, string
+assertions — the template is one resource — plus `bash -n`); both YAML
+files are also parsed with PyYAML in the local verification run. The
+`node --test tests/` directory form does not discover the file on Node 24
+in this environment (it tries to load the directory as a module), so
+`npm test` names the files explicitly — that is a runner quirk, not a test
+failure.
 
 ## 2026-12-10 — Day 1: template + deploy script + sample site (case 1 of 5)
 
@@ -174,14 +250,68 @@ The `SiteBucketPolicy` references the distribution ARN, which is the
 documented OAC pattern (the policy resource is created after the
 distribution), but that ordering is unproven until the first real deploy.
 
-## Static Site on S3 + CloudFront — build plan (case 1 of 5)
+## 2026-12-11 — Day 2: custom domain + ACM certificate + Route 53 alias (case 2 of 5)
+
+Day 2 puts the site on a real domain name. The hard part is not the DNS
+record — it is where the certificate has to live: CloudFront only accepts
+ACM certificates from us-east-1, and a CloudFormation stack is
+single-region, so the certificate gets its own small stack deployed in
+us-east-1 while the main stack stays in Sydney. The deploy order is
+therefore main stack (creates the zone) → cert stack (issues the cert,
+DNS-validated automatically) → main stack again (attaches the cert).
+
+**What changed**
+
+- `template.yaml` — new parameters `CertificateArn` and `HostedZoneId`
+  (both optional, empty by default). New conditions: `HasCertificate`,
+  `UseCustomDomain` (domain *and* certificate — an alias without a custom
+  certificate is a CloudFront deploy error, so a domain alone is a no-op
+  instead of a failure) and `CreateHostedZone` (domain set, no zone id
+  passed in). New resources: `SiteHostedZone` (created only when no zone
+  id is given) and `SiteDnsRecord`, an alias A record pointing the domain
+  at the distribution via CloudFront's fixed hosted zone id
+  `Z2FDTNDATAQYW2`. The distribution gains `ViewerCertificate` (ACM cert,
+  SNI, TLS 1.2 minimum, default certificate otherwise) and its `Aliases`
+  are now gated on `UseCustomDomain` instead of the domain alone. New
+  outputs: `HostedZoneId` and `CustomDomainURL`.
+- `cert.yaml` (new) — one ACM certificate, DNS validation, validation
+  records created in the given hosted zone automatically. Deploy in
+  us-east-1 only.
+- `deploy-cert.sh` (new) — validates and deploys `cert.yaml` in us-east-1,
+  waits for ACM DNS validation, prints the certificate ARN and the exact
+  command to attach it. Fails fast without `DOMAIN_NAME` and
+  `HOSTED_ZONE_ID`.
+- `deploy.sh` — passes `DomainName`, `CertificateArn` and `HostedZoneId`
+  through, reads the new outputs back, prints the custom domain URL when
+  it exists and warns plainly when a domain is set without a certificate.
+- `tests/template.test.js` — 13 → 20 tests (new parameters, conditions,
+  ViewerCertificate, hosted zone, alias record, conditional outputs,
+  deploy.sh Day 2 behaviour). `tests/cert.test.js` (new, 8 tests) covers
+  `cert.yaml` + `deploy-cert.sh`. `package.json` — `npm test` now runs
+  both suites. 28/28 passing in this environment.
+- Cost: a custom domain adds one Route 53 hosted zone at $0.50/month; the
+  ACM public certificate is free. Total at the worked-example size:
+  $0.50/month with a domain, $0.00 without.
+
+**Honest limit:** no domain exists and no certificate has been issued —
+there is no real domain name in this environment and no deploy has been
+run against a real AWS account — so the three-step flow, the DNS
+validation wait and the conditional outputs are validated by reading and
+by the tests above, not by a live deploy. The conditional outputs use
+`!If` returning an empty string when no domain is set; that pattern is
+unproven until the first real deploy, same as the Day 1 note on the bucket
+policy ordering. The Route 53 / ACM prices are published list prices
+checked 11 Dec 2026, not a measured bill.
+
+## Static Site on S3 + CloudFront — build plan (case 2 of 5)
 
 Day 1 (done 2026-12-10): template + deploy script + sample site — private
 bucket, OAC, distribution, SPA fallback, 13 tests. Not yet deployed
 against a real account.
 
-Day 2: custom domain + ACM certificate (us-east-1, as CloudFront requires)
-+ Route 53 alias record.
+Day 2 (done 2026-12-11): custom domain + ACM certificate (us-east-1, as
+CloudFront requires) + Route 53 alias record. 28 tests. Not yet deployed
+against a real account — no real domain, no certificate issued.
 
 Day 3: invalidation strategy + cache tuning — per-path invalidations on
 deploy instead of `/*`, cache headers per file type, long TTLs for hashed
