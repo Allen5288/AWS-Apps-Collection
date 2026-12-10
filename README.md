@@ -65,8 +65,8 @@ A full-featured social media application built with modern web technologies and 
 
 ### 02 - Static Site on S3 + CloudFront
 
-**Technology Stack**: CloudFormation, Amazon S3, Amazon CloudFront, AWS CLI
-**Architecture**: Static website hosted on a private S3 bucket, served worldwide through CloudFront with Origin Access Control (OAC)
+**Technology Stack**: CloudFormation, Amazon S3, Amazon CloudFront, Amazon Route 53, AWS Certificate Manager, AWS CLI
+**Architecture**: Static website hosted on a private S3 bucket, served worldwide through CloudFront with Origin Access Control (OAC), on a custom domain with an ACM certificate
 
 A small-business website (demo bakery) hosted as static files: no servers, no database, and a bill that stays inside the free tier at small scale.
 
@@ -75,12 +75,15 @@ A small-business website (demo bakery) hosted as static files: no servers, no da
 - Private S3 bucket (Block Public Access on, versioning on) — nothing is public except through CloudFront
 - CloudFront distribution with OAC (SigV4) — the bucket only answers CloudFront
 - HTTPS redirect, compression, SPA-style 404 → index.html fallback
+- Custom domain: ACM certificate in us-east-1 (as CloudFront requires) + Route 53 alias record — $0.50/month for the hosted zone, certificate free
 - Deploy script: validate template, deploy stack, sync site, invalidate cache
 
 **AWS Services Used**:
 
 - Amazon S3 (Storage)
 - Amazon CloudFront (CDN)
+- Amazon Route 53 (DNS)
+- AWS Certificate Manager (TLS certificates)
 
 [📖 View Project Details](./02%20-%20StaticSite-CloudFront/README.md)
 
