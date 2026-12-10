@@ -1,0 +1,25 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "ACM certificate for the static site custom domain (Day 2). Deploy this stack in us-east-1 ONLY - CloudFront only accepts ACM certificates from us-east-1, and a CloudFormation stack is single-region, so the certificate cannot live in the main stack (ap-southeast-2). DNS validation records are created in the hosted zone automatically."
+
+Parameters:
+  DomainName:
+    Type: String
+    Description: "The custom domain the certificate covers (e.g. www.example.com.au). Must match the DomainName parameter of the main stack."
+  HostedZoneId:
+    Type: String
+    Description: "Route 53 hosted zone id for the domain, for DNS validation. Take it from the main stack's HostedZoneId output. CloudFormation creates the ACM validation CNAME record in this zone automatically when HostedZoneId is given here."
+
+Resources:
+  SiteCertificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref DomainName
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - DomainName: !Ref DomainName
+          HostedZoneId: !Ref HostedZoneId
+
+Outputs:
+  CertificateArn:
+    Description: "ARN of the validated ACM certificate. Pass it as CertificateArn when re-running the main deploy.sh."
+    Value: !Ref SiteCertificate
