@@ -3,7 +3,8 @@
 Host a small-business website as static files on S3, served worldwide through
 CloudFront. The bucket is private — nobody can read it directly — and only the
 CloudFront distribution can fetch objects from it, via Origin Access Control
-(OAC). One script deploys the stack, syncs the site and invalidates the cache.
+(OAC). One script deploys the stack, syncs the site with per-type cache
+headers, and invalidates exactly the paths that changed.
 
 ## What this is for
 
@@ -39,6 +40,12 @@ Viewer --HTTPS--> Route 53 alias record (example.com.au)
   cookies forwarded, `DefaultTTL` 1 day / `MaxTTL` 1 year. `PriceClass_All`
   by default; set the `PriceClass` parameter to `PriceClass_100` to serve
   from US/Canada/Europe edges only and cut cost.
+- **Cache tuning (Day 3)** — an ordered cache behaviour for `assets/*`
+  caches content-hashed files for a year (`MinTTL`/`DefaultTTL`/`MaxTTL`
+  all 31536000), while pages stay on the 1-day default TTL. The sync sets
+  matching `Cache-Control` headers on the S3 objects (`max-age=86400` for
+  pages, `max-age=31536000, immutable` for assets), and deploys invalidate
+  only the paths that changed instead of `/*`.
 - **Custom domain (Day 2)** — an ACM certificate in **us-east-1** (the
   only region CloudFront accepts certificates from) attached to the
   distribution with SNI and TLS 1.2 minimum, and a Route 53 alias A record
@@ -64,10 +71,11 @@ Viewer --HTTPS--> Route 53 alias record (example.com.au)
 |---|---|
 | `template.yaml` | CloudFormation template (plain CloudFormation, not SAM — there is no Lambda here, so a transform would add nothing). Bucket, OAC, distribution, bucket policy, Route 53 hosted zone + alias record, outputs. |
 | `cert.yaml` | Small separate template for the ACM certificate — deploy in us-east-1 only (see below). |
-| `deploy.sh` | Validates the template, deploys/updates the stack, syncs `site/`, creates a `/*` invalidation. |
+| `deploy.sh` | Validates the template, deploys/updates the stack, syncs `site/` with per-type cache headers, creates a per-path invalidation for the files that changed (`--full-invalidate` forces `/*`, `--no-invalidate` skips it). |
 | `deploy-cert.sh` | Deploys `cert.yaml` in us-east-1 and waits for ACM DNS validation. |
 | `site/index.html` | Demo bakery page (fictional business, labelled as such). |
-| `tests/template.test.js` | 20 tests, Node built-in runner, no dependencies. |
+| `site/assets/main.b4f9abd5.css` | The page stylesheet, extracted from the inline `<style>` block. The name is content-hashed (first 8 hex of the file's SHA-256) — a changed stylesheet gets a new name, so the old path never needs invalidating. |
+| `tests/template.test.js` | 27 tests, Node built-in runner, no dependencies. |
 | `tests/cert.test.js` | 8 tests for `cert.yaml` + `deploy-cert.sh`. |
 | `package.json` | `npm test` runs both suites with `node --test`. |
 
@@ -84,6 +92,33 @@ export BUCKET_PREFIX=wattle-crumb-site     # optional, this is the default
 The script prints the site URL when it finishes. The bucket name is
 `<prefix>-<account-id>-<region>` so it is globally unique without inventing
 a name by hand.
+
+### Cache + invalidation (Day 3)
+
+Every deploy syncs in two steps, because `aws s3 sync` takes one
+`--cache-control` value per call: everything except `site/assets/*` gets
+`public, max-age=86400` (pages are fresh within a day even if an edge
+misses the invalidation), and `site/assets/*` gets
+`public, max-age=31536000, immutable` (a changed asset gets a new hashed
+name, so the old path never needs invalidating).
+
+Before syncing, the script dry-runs the same two syncs and collects the
+keys that would change, then invalidates exactly those paths. A changed
+`index.html` also invalidates `/` (it is also served as the default root
+object). If nothing changed, no invalidation is created; if more than 200
+paths changed, it falls back to `/*`.
+
+```bash
+./deploy.sh                    # default: invalidate only changed paths
+./deploy.sh --full-invalidate  # invalidate /* (first deploy, or after a big restructure)
+./deploy.sh --no-invalidate    # skip invalidation (preview deploys)
+./deploy.sh --help             # the full header comment
+```
+
+Honest note: `/*` counts as ONE path in CloudFront's invalidation pricing,
+so per-path invalidation is not a cost saving at this size — the win is
+precision. A blanket `/*` evicts every edge copy on every deploy, including
+assets that did not change; per-path leaves them warm.
 
 ### Custom domain (Day 2)
 
@@ -156,7 +191,7 @@ Worked example — 10,000 visits a month, ~50 KB of page + assets each:
 | Storage | A few MB of HTML × $0.025 / GB | ≈ $0.00 |
 | Egress | 10,000 × 50 KB ≈ 0.5 GB, inside the 1 TB free tier | $0.00 |
 | Requests | ~10,000 HTTPS requests, inside the 10M free tier | $0.00 |
-| Invalidations | A handful of deploys × 1 path each, inside the 1,000 free | $0.00 |
+| Invalidations | A handful of deploys × a few paths each, inside the 1,000 free | $0.00 |
 | Hosted zone | One Route 53 zone for the custom domain | $0.50 |
 | Certificate | ACM public certificate | $0.00 |
 
@@ -180,7 +215,7 @@ npm test
 # or: node --test tests/template.test.js tests/cert.test.js
 ```
 
-28 tests, all passing. They parse `template.yaml` with a small hand-rolled
+35 tests, all passing. They parse `template.yaml` with a small hand-rolled
 YAML-subset parser in the test file (maps, lists, lists of maps, scalars;
 `!Ref`/`!Sub`/`!GetAtt` kept as strings) — no YAML dependency was added
 just for tests, and the parser throws instead of silently passing if the
@@ -203,11 +238,17 @@ and `deploy.sh` passes the three new parameters, reads the new outputs and
 warns when a domain is set without a certificate. `cert.yaml` + 
 `deploy-cert.sh` are covered by `tests/cert.test.js` (8 tests, string
 assertions — the template is one resource — plus `bash -n`); both YAML
-files are also parsed with PyYAML in the local verification run. The
-`node --test tests/` directory form does not discover the file on Node 24
-in this environment (it tries to load the directory as a module), so
-`npm test` names the files explicitly — that is a runner quirk, not a test
-failure.
+files are also parsed with PyYAML in the local verification run. Day 3
+adds 7 tests: the `assets/*` ordered behaviour has 1-year TTLs, the
+default behaviour still caches pages for 1 day, `deploy.sh` builds the
+invalidation from a dry-run diff (including the `/index.html` → `/` rule,
+the no-change skip and the >200-paths `/*` fallback), the two sync steps
+set the right `Cache-Control` headers, the `--full-invalidate` /
+`--no-invalidate` flags work, and the stylesheet filename hash matches
+the CSS content it names. The `node --test tests/` directory form does not
+discover the file on Node 24 in this environment (it tries to load the
+directory as a module), so `npm test` names the files explicitly — that is
+a runner quirk, not a test failure.
 
 ## 2026-12-10 — Day 1: template + deploy script + sample site (case 1 of 5)
 
@@ -303,7 +344,62 @@ unproven until the first real deploy, same as the Day 1 note on the bucket
 policy ordering. The Route 53 / ACM prices are published list prices
 checked 11 Dec 2026, not a measured bill.
 
-## Static Site on S3 + CloudFront — build plan (case 2 of 5)
+## 2026-12-12 — Day 3: invalidation strategy + cache tuning (case 3 of 5)
+
+Day 3 stops invalidating the whole site on every deploy. The old
+`/*` invalidation evicted every edge copy — including assets that had not
+changed — and told the reader nothing about what actually went out. Now
+the deploy dry-runs the sync first, works out which keys really changed,
+and invalidates exactly those paths. Cache lifetimes are split the same
+way the files are: pages get a day, content-hashed assets get a year.
+
+**What changed**
+
+- `template.yaml` — new `OrderedCacheBehaviors` entry for `assets/*`:
+  1-year `MinTTL`/`DefaultTTL`/`MaxTTL` (31536000), HTTPS redirect,
+  compression, same S3 origin. The default behaviour is unchanged (pages
+  on a 1-day default TTL). The comment on the behaviour states the rule
+  plainly: only files whose name contains a content hash may live in
+  `assets/` — an unhashed file there would be stuck in edge caches for a
+  year after an edit.
+- `deploy.sh` — two sync steps with per-type `Cache-Control` headers
+  (`public, max-age=86400` for pages, `public, max-age=31536000, immutable`
+  for `assets/`), and a dry-run diff before syncing that collects the
+  changed keys into the invalidation. A changed `index.html` also
+  invalidates `/` (DefaultRootObject). Nothing changed → no invalidation
+  at all; more than 200 paths changed → falls back to `/*`. New flags:
+  `--full-invalidate` forces `/*`, `--no-invalidate` skips invalidation,
+  `--help` prints the header comment. The two flags cannot be combined.
+- `site/index.html` + `site/assets/main.b4f9abd5.css` (new) — the inline
+  `<style>` block is extracted to a content-hashed stylesheet (the hash is
+  the first 8 hex of the file's SHA-256), linked from the page. A changed
+  stylesheet gets a new name, so the old path never needs invalidating —
+  that is what makes the 1-year cache safe.
+- `tests/template.test.js` — 20 → 27 tests (the `assets/*` 1-year TTLs,
+  the unchanged 1-day page TTL, the dry-run diff and the `/index.html` →
+  `/` rule, the no-change skip, the >200-paths fallback, the two
+  `Cache-Control` headers, both flags, and the filename-hash check).
+  `package.json` description now says Day 3. 35/35 passing in this
+  environment (Node v24.22.1), plus a stubbed-`aws` run of the real
+  `deploy.sh` in five scenarios: per-path (4 paths, including `/`),
+  no-change (no invalidation), `--full-invalidate` (`/*`),
+  `--no-invalidate` (skipped), 201 changed paths (falls back to `/*`).
+- Cost: unchanged at this size — per-path invalidations use a few paths
+  per deploy instead of one `/*`, both inside the 1,000 free paths a
+  month, so the worked example stays $0.00/month without a domain and
+  $0.50/month with one.
+
+**Honest limit:** no deploy has been run against a real AWS account, so
+the dry-run diff, the `Cache-Control` headers and the invalidation paths
+are verified against a stubbed `aws` CLI and by the tests, not by a live
+deploy. The stub reproduces `aws s3 sync --dryrun` output line-for-line,
+but the real CLI's wording could differ in a future version — if it does,
+the sed in `collect_changed_paths` would silently collect nothing and
+deploys would skip invalidations, so the first real deploy should be
+watched for the "Changed paths:" line. The `/*`-is-one-path pricing note
+is from the published CloudFront pricing page (checked 10 Dec 2026).
+
+## Static Site on S3 + CloudFront — build plan (case 3 of 5)
 
 Day 1 (done 2026-12-10): template + deploy script + sample site — private
 bucket, OAC, distribution, SPA fallback, 13 tests. Not yet deployed
@@ -313,9 +409,12 @@ Day 2 (done 2026-12-11): custom domain + ACM certificate (us-east-1, as
 CloudFront requires) + Route 53 alias record. 28 tests. Not yet deployed
 against a real account — no real domain, no certificate issued.
 
-Day 3: invalidation strategy + cache tuning — per-path invalidations on
-deploy instead of `/*`, cache headers per file type, long TTLs for hashed
-assets.
+Day 3 (done 2026-12-12): invalidation strategy + cache tuning — per-path
+invalidations on deploy instead of `/*`, cache headers per file type
+(1-day pages, 1-year immutable hashed assets), `assets/*` ordered cache
+behaviour with 1-year TTLs, content-hashed stylesheet. 35 tests. Not yet
+deployed against a real account — the dry-run diff is verified against a
+stubbed `aws` CLI only.
 
 Day 4: WAF + access logging — a basic WAF web ACL on the distribution and
 S3 access logs for the bucket, with the log bucket kept separate.

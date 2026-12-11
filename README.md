@@ -76,7 +76,8 @@ A small-business website (demo bakery) hosted as static files: no servers, no da
 - CloudFront distribution with OAC (SigV4) — the bucket only answers CloudFront
 - HTTPS redirect, compression, SPA-style 404 → index.html fallback
 - Custom domain: ACM certificate in us-east-1 (as CloudFront requires) + Route 53 alias record — $0.50/month for the hosted zone, certificate free
-- Deploy script: validate template, deploy stack, sync site, invalidate cache
+- Deploy script: validate template, deploy stack, sync site, invalidate only changed paths
+- Cache tuning (Day 3): per-type cache headers (1-day pages, 1-year immutable hashed assets), `assets/*` 1-year TTLs, `--full-invalidate` / `--no-invalidate` flags
 
 **AWS Services Used**:
 

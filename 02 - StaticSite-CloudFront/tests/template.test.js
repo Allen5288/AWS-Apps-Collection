@@ -1,6 +1,6 @@
 'use strict';
 /**
- * Tests for the Static Site on S3 + CloudFront case (Days 1-2).
+ * Tests for the Static Site on S3 + CloudFront case (Days 1-3).
  *
  * No new dependencies: the template is parsed by the small YAML-subset
  * parser below (maps, lists, lists of maps, scalars, !Ref/!Sub/!GetAtt tags
@@ -12,6 +12,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -19,6 +20,7 @@ const ROOT = path.join(__dirname, '..');
 const TEMPLATE = fs.readFileSync(path.join(ROOT, 'template.yaml'), 'utf8');
 const DEPLOY_SH = fs.readFileSync(path.join(ROOT, 'deploy.sh'), 'utf8');
 const INDEX_HTML = fs.readFileSync(path.join(ROOT, 'site', 'index.html'), 'utf8');
+const PACKAGE_JSON = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 
 // --- Minimal YAML-subset parser -------------------------------------------
 function scalar(value) {
@@ -270,6 +272,10 @@ test('Day 2 outputs: hosted zone id and custom domain URL are conditional', () =
 });
 
 // --- deploy.sh ---------------------------------------------------------------
+// --- Day 3: per-path invalidation (default), "/*" only on --full-invalidate
+// or when very many paths changed. The old "invalidation covers all paths"
+// assertion from Days 1-2 is replaced: a blanket /* on every deploy would
+// evict unchanged assets from edge caches for no reason.
 test('deploy.sh is strict bash and runs the four required AWS steps', () => {
   assert.match(DEPLOY_SH, /^set -euo pipefail/m);
   for (const step of [
@@ -281,7 +287,11 @@ test('deploy.sh is strict bash and runs the four required AWS steps', () => {
     assert.ok(DEPLOY_SH.includes(step), `deploy.sh missing step: ${step}`);
   }
   assert.ok(DEPLOY_SH.includes('--delete'), 's3 sync should remove deleted files (--delete)');
-  assert.ok(DEPLOY_SH.includes('/*'), 'invalidation should cover all paths ("/*")');
+  // Per-path by default: the invalidation takes the collected paths array,
+  // not a literal "/*". "/*" appears only in the --full-invalidate branch
+  // and the >200-changed-paths fallback.
+  assert.ok(DEPLOY_SH.includes('--paths "${CHANGED_PATHS[@]}"'), 'default invalidation must use the changed-paths list');
+  assert.equal((DEPLOY_SH.match(/--paths "\/\*"/g) || []).length, 2, '"/*" must appear exactly twice (full-invalidate + >200 fallback)');
 });
 
 test('deploy.sh (Day 2) passes domain, certificate and zone parameters', () => {
@@ -318,4 +328,93 @@ test('site/index.html is a complete demo page, clearly fictional', () => {
   assert.match(INDEX_HTML, /fictional/i, 'demo content must be labelled fictional');
   assert.doesNotMatch(INDEX_HTML, /lorem ipsum/i, 'no placeholder text');
   assert.doesNotMatch(INDEX_HTML, /TODO|FIXME/);
+});
+
+// --- Day 3: cache tuning + per-path invalidation ---------------------------
+test('Day 3 distribution: assets/* cache behaviour has 1-year TTLs', () => {
+  const cfg = distribution.Properties.DistributionConfig;
+  const ordered = cfg.OrderedCacheBehaviors;
+  assert.ok(Array.isArray(ordered), 'OrderedCacheBehaviors must be a list');
+  assert.equal(ordered.length, 1, 'exactly one ordered behaviour (assets/*)');
+  const assets = ordered[0];
+  assert.equal(assets.PathPattern, 'assets/*');
+  assert.equal(assets.TargetOriginId, 'S3Origin');
+  assert.equal(assets.ViewerProtocolPolicy, 'redirect-to-https');
+  assert.equal(assets.Compress, true);
+  assert.deepEqual(assets.AllowedMethods, ['GET', 'HEAD', 'OPTIONS']);
+  assert.deepEqual(assets.CachedMethods, ['GET', 'HEAD']);
+  assert.equal(assets.ForwardedValues.QueryString, false);
+  assert.equal(assets.ForwardedValues.Cookies.Forward, 'none');
+  // Immutable hashed assets: a full year at the edge and in the browser.
+  assert.equal(assets.MinTTL, 31536000);
+  assert.equal(assets.DefaultTTL, 31536000);
+  assert.equal(assets.MaxTTL, 31536000);
+});
+
+test('Day 3 distribution: default behaviour still caches pages for 1 day', () => {
+  const behaviour = distribution.Properties.DistributionConfig.DefaultCacheBehavior;
+  assert.equal(behaviour.DefaultTTL, 86400, 'pages stay on a 1-day default TTL');
+  assert.equal(behaviour.MaxTTL, 31536000);
+  assert.equal(behaviour.MinTTL, 0);
+});
+
+test('Day 3 deploy.sh: per-path invalidation from a dry-run diff', () => {
+  // The changed paths come from dry-running the same syncs that follow.
+  assert.ok(DEPLOY_SH.includes('collect_changed_paths'), 'deploy.sh must compute changed paths');
+  assert.match(DEPLOY_SH, /s3 sync.*--dryrun/, 'the diff must come from a --dryrun sync');
+  assert.ok(DEPLOY_SH.includes('sort -u'), 'changed paths must be de-duplicated');
+  // /index.html is also served as / (DefaultRootObject): both are invalidated.
+  assert.ok(DEPLOY_SH.includes('"/index.html"'), 'deploy.sh must handle the index.html -> / case');
+  assert.ok(DEPLOY_SH.includes('CHANGED_PATHS+=("/")'), 'deploy.sh must add "/" when index.html changed');
+  // Nothing changed: no invalidation is created at all.
+  assert.match(DEPLOY_SH, /No files changed -- skipping CloudFront invalidation/);
+  // Many paths changed: fall back to "/*" instead of hundreds of paths.
+  assert.match(DEPLOY_SH, /-gt 200/);
+  // The per-path branch passes the array, not a wildcard.
+  assert.ok(DEPLOY_SH.includes('--paths "${CHANGED_PATHS[@]}"'));
+});
+
+test('Day 3 deploy.sh: cache-control headers per file type, two sync steps', () => {
+  // Pages/mutable files: 1-day cache. Hashed assets: 1-year immutable.
+  assert.ok(DEPLOY_SH.includes('--cache-control "public, max-age=86400"'), 'mutable files need max-age=86400');
+  assert.ok(DEPLOY_SH.includes('--cache-control "public, max-age=31536000, immutable"'), 'hashed assets need max-age=31536000, immutable');
+  // The mutable-files sync excludes assets/ so the two steps do not overlap.
+  assert.ok(DEPLOY_SH.includes('--exclude "assets/*"'), 'first sync must exclude assets/*');
+  assert.ok(DEPLOY_SH.includes('s3 sync "${SITE_DIR}/assets"'), 'second sync must cover site/assets only');
+  // The dry-run diff must mirror the same two steps (count the invocations,
+  // not the word --dryrun, which also appears in the header comment).
+  assert.equal((DEPLOY_SH.match(/--dryrun --region/g) || []).length, 2, 'both sync steps need a dry run');
+});
+
+test('Day 3 deploy.sh: --full-invalidate and --no-invalidate flags', () => {
+  assert.ok(DEPLOY_SH.includes('--full-invalidate'), 'missing --full-invalidate flag');
+  assert.ok(DEPLOY_SH.includes('--no-invalidate'), 'missing --no-invalidate flag');
+  assert.match(DEPLOY_SH, /FULL_INVALIDATE=true/, 'flag must set FULL_INVALIDATE');
+  assert.match(DEPLOY_SH, /NO_INVALIDATE=true/, 'flag must set NO_INVALIDATE');
+  assert.match(DEPLOY_SH, /cannot be combined/, 'the two flags must conflict');
+  assert.match(DEPLOY_SH, /Skipping CloudFront invalidation \(--no-invalidate\)/);
+  assert.match(DEPLOY_SH, /Unknown option/, 'unknown flags must fail fast');
+});
+
+test('Day 3 site: stylesheet is a content-hashed asset, linked from index.html', () => {
+  const assetsDir = path.join(ROOT, 'site', 'assets');
+  const files = fs.readdirSync(assetsDir);
+  assert.equal(files.length, 1, 'exactly one asset file expected');
+  const [name] = files;
+  const match = name.match(/^main\.([0-9a-f]{8})\.css$/);
+  assert.ok(match, `asset file must be main.<8-hex-hash>.css, got ${name}`);
+  // The hash in the filename must be the first 8 hex of the file's SHA-256:
+  // a changed stylesheet gets a new name, so the old path never needs
+  // invalidating and the 1-year cache is safe.
+  const css = fs.readFileSync(path.join(assetsDir, name));
+  const digest = crypto.createHash('sha256').update(css).digest('hex').slice(0, 8);
+  assert.equal(match[1], digest, 'filename hash must match the CSS content hash');
+  assert.match(INDEX_HTML, new RegExp(`/assets/${name.replace(/\./g, '\\.')}`), 'index.html must link the hashed stylesheet');
+  assert.doesNotMatch(INDEX_HTML, /<style>/, 'the inline <style> block must be gone');
+  assert.match(css.toString(), /Wattle|bakery|#7a4a21/, 'the extracted stylesheet must be the site CSS');
+});
+
+test('Day 3 package.json describes Day 3', () => {
+  assert.match(PACKAGE_JSON.description, /Day 3/);
+  assert.match(PACKAGE_JSON.description, /cache|invalidat/i);
 });
