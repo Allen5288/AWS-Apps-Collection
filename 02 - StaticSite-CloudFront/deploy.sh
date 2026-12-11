@@ -1,11 +1,44 @@
 #!/usr/bin/env bash
-# Deploy the Static Site on S3 + CloudFront stack (Day 2).
+# Deploy the Static Site on S3 + CloudFront stack (Day 3).
 #
 # What it does:
 #   1. Validates template.yaml with CloudFormation (catches syntax errors early).
 #   2. Creates or updates the stack (idempotent -- aws cloudformation deploy).
-#   3. Syncs site/ to the private S3 bucket (files are served only via CloudFront).
-#   4. Creates a CloudFront invalidation so viewers get the new files at once.
+#   3. Syncs site/ to the private S3 bucket (files are served only via CloudFront),
+#      with a Cache-Control header per file type (Day 3, see below).
+#   4. Creates a CloudFront invalidation for exactly the paths that changed
+#      (Day 3), instead of invalidating everything with "/*".
+#
+# Cache headers (Day 3) -- two sync steps, because `aws s3 sync` takes one
+# --cache-control value per call:
+#   - Everything except site/assets/* gets "public, max-age=86400" (1 day):
+#     a changed page is fresh within a day even if an edge misses the
+#     invalidation, and the page itself is cheap to re-fetch.
+#   - site/assets/* gets "public, max-age=31536000, immutable" (1 year):
+#     assets are content-hashed (e.g. main.b4f9abd5.css), so a changed file
+#     gets a new name and the old path never needs invalidating. Never put
+#     an unhashed file in assets/ -- it would be stuck in edge caches for a
+#     year. CloudFront honours the origin Cache-Control header, and the
+#     template's OrderedCacheBehavior for assets/* sets the same 1-year TTLs
+#     as a backstop.
+#
+# Invalidation (Day 3) -- before syncing, the script dry-runs the same two
+# syncs and collects the keys that would be uploaded or deleted. It then
+# invalidates exactly those paths. Two extras:
+#   - /index.html is also served as / (DefaultRootObject), so a changed
+#     index.html invalidates both paths.
+#   - If nothing changed, no invalidation is created at all. If more than
+#     200 paths changed, it falls back to "/*" (one path, one invalidation,
+#     cheaper in the 1,000-free-paths-a-month allowance than 200+ paths).
+#   - /* counts as ONE path in CloudFront's invalidation pricing, so
+#     per-path invalidation is not a cost saving at this size -- the win is
+#     precision: unchanged assets stay warm in edge caches instead of being
+#     evicted on every deploy.
+#
+# Flags:
+#   --full-invalidate   invalidate "/*" instead of the changed paths
+#   --no-invalidate     skip the invalidation entirely (preview deploys)
+#   --help              print this help
 #
 # Custom domain (Day 2) takes three runs, because CloudFront only accepts
 # ACM certificates from us-east-1 and a stack is single-region:
@@ -27,9 +60,32 @@ BUCKET_PREFIX="${BUCKET_PREFIX:-wattle-crumb-site}"
 DOMAIN_NAME="${DOMAIN_NAME:-}"
 CERTIFICATE_ARN="${CERTIFICATE_ARN:-}"
 HOSTED_ZONE_ID="${HOSTED_ZONE_ID:-}"
+FULL_INVALIDATE=false
+NO_INVALIDATE=false
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEMPLATE_FILE="${SCRIPT_DIR}/template.yaml"
 SITE_DIR="${SCRIPT_DIR}/site"
+
+# Day 3 flags: --full-invalidate forces "/*", --no-invalidate skips the
+# invalidation step entirely. Default is per-path (only changed files).
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --full-invalidate) FULL_INVALIDATE=true; shift ;;
+    --no-invalidate) NO_INVALIDATE=true; shift ;;
+    --help|-h)
+      sed -n '2,/^# Needs/p' "$0" | sed 's/^# //; s/^#$//'
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1 (try --help)" >&2
+      exit 1
+      ;;
+  esac
+done
+if [ "$FULL_INVALIDATE" = true ] && [ "$NO_INVALIDATE" = true ]; then
+  echo "--full-invalidate and --no-invalidate cannot be combined." >&2
+  exit 1
+fi
 
 command -v aws >/dev/null 2>&1 || { echo "aws CLI not found -- install AWS CLI v2 first." >&2; exit 1; }
 [ -f "$TEMPLATE_FILE" ] || { echo "template not found: $TEMPLATE_FILE" >&2; exit 1; }
@@ -73,14 +129,65 @@ ZONE_ID="$(aws cloudformation describe-stacks \
 [ -n "$BUCKET" ] && [ "$BUCKET" != "None" ] || { echo "Could not read BucketName from stack outputs." >&2; exit 1; }
 [ -n "$DISTRIBUTION_ID" ] && [ "$DISTRIBUTION_ID" != "None" ] || { echo "Could not read DistributionId from stack outputs." >&2; exit 1; }
 
-echo "== Syncing ${SITE_DIR} to s3://${BUCKET} =="
-aws s3 sync "$SITE_DIR" "s3://${BUCKET}" --delete --region "$REGION"
+# Day 3: work out which keys the sync will change, from a dry run of the
+# same two sync steps below. `aws s3 sync --dryrun` prints one line per
+# change -- "upload: <local> to s3://<bucket>/<key>" or
+# "delete: s3://<bucket>/<key>" -- and the sed below turns each into "/key".
+# Runs before the real sync; if the dry run fails the deploy stops here
+# instead of syncing blind.
+collect_changed_paths() {
+  aws s3 sync "$SITE_DIR" "s3://${BUCKET}" --delete --exclude "assets/*" \
+    --dryrun --region "$REGION" \
+    | sed -n 's/^upload: .* to s3:\/\/[^\/]*\//\//p; s/^delete: s3:\/\/[^\/]*\//\//p'
+  aws s3 sync "${SITE_DIR}/assets" "s3://${BUCKET}/assets" \
+    --dryrun --region "$REGION" \
+    | sed -n 's/^upload: .* to s3:\/\/[^\/]*\//\//p; s/^delete: s3:\/\/[^\/]*\//\//p'
+}
 
-echo "== Invalidating CloudFront cache (${DISTRIBUTION_ID}) =="
-aws cloudfront create-invalidation \
-  --distribution-id "$DISTRIBUTION_ID" \
-  --paths "/*" \
-  --region "$REGION" >/dev/null
+CHANGED_PATHS=()
+if [ "$FULL_INVALIDATE" = false ] && [ "$NO_INVALIDATE" = false ]; then
+  echo "== Checking which files changed (dry run) =="
+  while IFS= read -r line; do
+    [ -n "$line" ] && CHANGED_PATHS+=("$line")
+  done < <(collect_changed_paths | sort -u)
+  # /index.html is also served as / (DefaultRootObject), so invalidate both.
+  for p in "${CHANGED_PATHS[@]}"; do
+    if [ "$p" = "/index.html" ]; then CHANGED_PATHS+=("/"); break; fi
+  done
+  echo "Changed paths: ${#CHANGED_PATHS[@]}"
+fi
+
+echo "== Syncing ${SITE_DIR} to s3://${BUCKET} =="
+# Pages and other mutable files: 1-day browser/edge cache.
+aws s3 sync "$SITE_DIR" "s3://${BUCKET}" --delete --exclude "assets/*" \
+  --cache-control "public, max-age=86400" --region "$REGION"
+# Content-hashed assets: 1-year immutable cache (new content = new name).
+aws s3 sync "${SITE_DIR}/assets" "s3://${BUCKET}/assets" \
+  --cache-control "public, max-age=31536000, immutable" --region "$REGION"
+
+if [ "$NO_INVALIDATE" = true ]; then
+  echo "Skipping CloudFront invalidation (--no-invalidate)."
+elif [ "$FULL_INVALIDATE" = true ]; then
+  echo "== Invalidating CloudFront cache (${DISTRIBUTION_ID}): /* =="
+  aws cloudfront create-invalidation \
+    --distribution-id "$DISTRIBUTION_ID" \
+    --paths "/*" \
+    --region "$REGION" >/dev/null
+elif [ "${#CHANGED_PATHS[@]}" -eq 0 ]; then
+  echo "No files changed -- skipping CloudFront invalidation."
+elif [ "${#CHANGED_PATHS[@]}" -gt 200 ]; then
+  echo "== Invalidating CloudFront cache (${DISTRIBUTION_ID}): ${#CHANGED_PATHS[@]} paths changed, using /* instead =="
+  aws cloudfront create-invalidation \
+    --distribution-id "$DISTRIBUTION_ID" \
+    --paths "/*" \
+    --region "$REGION" >/dev/null
+else
+  echo "== Invalidating CloudFront cache (${DISTRIBUTION_ID}): ${#CHANGED_PATHS[@]} changed path(s) =="
+  aws cloudfront create-invalidation \
+    --distribution-id "$DISTRIBUTION_ID" \
+    --paths "${CHANGED_PATHS[@]}" \
+    --region "$REGION" >/dev/null
+fi
 
 echo "Done. Site URL: ${SITE_URL}"
 if [ -n "$CUSTOM_DOMAIN_URL" ] && [ "$CUSTOM_DOMAIN_URL" != "None" ]; then

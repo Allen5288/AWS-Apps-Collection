@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: "Static site on S3 + CloudFront (Day 2) - private bucket, Origin Access Control, cache behaviour, SPA-style 404 fallback, custom domain via ACM (us-east-1) + Route 53 alias record. Demo case, no real traffic yet."
+Description: "Static site on S3 + CloudFront (Day 3) - private bucket, Origin Access Control, cache behaviour, SPA-style 404 fallback, custom domain via ACM (us-east-1) + Route 53 alias record, cache tuning (long TTLs for content-hashed assets). Demo case, no real traffic yet."
 
 Parameters:
   BucketPrefix:
@@ -103,6 +103,32 @@ Resources:
           MinTTL: 0
           DefaultTTL: 86400
           MaxTTL: 31536000
+        # Day 3 - immutable, content-hashed assets (site/assets/*): a changed
+        # file gets a new name, so the old path never needs invalidating.
+        # One-year edge and browser cache (deploy.sh also sets
+        # "Cache-Control: public, max-age=31536000, immutable" on the S3
+        # object, which CloudFront honours). Keep assets/* strictly for
+        # files whose name contains a content hash - a plain main.css here
+        # would be stuck in edge caches for a year after an edit.
+        OrderedCacheBehaviors:
+          - PathPattern: "assets/*"
+            TargetOriginId: S3Origin
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+              - GET
+              - HEAD
+              - OPTIONS
+            CachedMethods:
+              - GET
+              - HEAD
+            Compress: true
+            ForwardedValues:
+              QueryString: false
+              Cookies:
+                Forward: none
+            MinTTL: 31536000
+            DefaultTTL: 31536000
+            MaxTTL: 31536000
         # SPA-style fallback: S3 answers 403 for a missing key on a private
         # bucket (and 404 for a missing object), so both return /index.html
         # with a 200 and the client-side router takes over. Delete this block
