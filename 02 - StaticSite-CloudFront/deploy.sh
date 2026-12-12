@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy the Static Site on S3 + CloudFront stack (Day 3).
+# Deploy the Static Site on S3 + CloudFront stack (Day 4).
 #
 # What it does:
 #   1. Validates template.yaml with CloudFormation (catches syntax errors early).
@@ -49,6 +49,13 @@
 #      ./deploy.sh                                   # attaches cert + alias
 # Leave DOMAIN_NAME empty to serve from the CloudFront domain only.
 #
+# WAF (Day 4) is opt-in and takes two runs, because a CloudFront-scope
+# web ACL must be created in us-east-1 and a stack is single-region:
+#   1. ./deploy-waf.sh                               # creates the web ACL
+#   2. WAF_WEB_ACL_ARN=<from deploy-waf.sh> ./deploy.sh  # attaches it
+# Leave WAF_WEB_ACL_ARN empty for no WAF (the script says so plainly).
+# Access logging needs no extra step: the stack creates a separate log
+# bucket and turns on CloudFront + S3 access logging automatically.
 # Needs: AWS CLI v2 configured with credentials that can manage S3 + CloudFront
 # (an IAM role or `aws configure` profile -- never put keys in this repo).
 # No real deploy has been run from this environment; see README.md.
@@ -60,6 +67,7 @@ BUCKET_PREFIX="${BUCKET_PREFIX:-wattle-crumb-site}"
 DOMAIN_NAME="${DOMAIN_NAME:-}"
 CERTIFICATE_ARN="${CERTIFICATE_ARN:-}"
 HOSTED_ZONE_ID="${HOSTED_ZONE_ID:-}"
+WAF_WEB_ACL_ARN="${WAF_WEB_ACL_ARN:-}"
 FULL_INVALIDATE=false
 NO_INVALIDATE=false
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -102,7 +110,7 @@ aws cloudformation deploy \
   --stack-name "$STACK_NAME" \
   --template-file "$TEMPLATE_FILE" \
   --region "$REGION" \
-  --parameter-overrides "BucketPrefix=${BUCKET_PREFIX}" "DomainName=${DOMAIN_NAME}" "CertificateArn=${CERTIFICATE_ARN}" "HostedZoneId=${HOSTED_ZONE_ID}" \
+  --parameter-overrides "BucketPrefix=${BUCKET_PREFIX}" "DomainName=${DOMAIN_NAME}" "CertificateArn=${CERTIFICATE_ARN}" "HostedZoneId=${HOSTED_ZONE_ID}" "WafWebAclArn=${WAF_WEB_ACL_ARN}" \
   --no-fail-on-empty-changeset
 
 BUCKET="$(aws cloudformation describe-stacks \
@@ -124,6 +132,10 @@ CUSTOM_DOMAIN_URL="$(aws cloudformation describe-stacks \
 ZONE_ID="$(aws cloudformation describe-stacks \
   --stack-name "$STACK_NAME" --region "$REGION" \
   --query "Stacks[0].Outputs[?OutputKey=='HostedZoneId'].OutputValue" \
+  --output text)"
+LOG_BUCKET="$(aws cloudformation describe-stacks \
+  --stack-name "$STACK_NAME" --region "$REGION" \
+  --query "Stacks[0].Outputs[?OutputKey=='LogBucketName'].OutputValue" \
   --output text)"
 
 [ -n "$BUCKET" ] && [ "$BUCKET" != "None" ] || { echo "Could not read BucketName from stack outputs." >&2; exit 1; }
@@ -195,6 +207,15 @@ if [ -n "$CUSTOM_DOMAIN_URL" ] && [ "$CUSTOM_DOMAIN_URL" != "None" ]; then
 elif [ -n "$DOMAIN_NAME" ]; then
   echo "Custom domain ${DOMAIN_NAME} is set but no certificate is attached yet."
   echo "Run ./deploy-cert.sh with HOSTED_ZONE_ID=${ZONE_ID}, then re-run this script with CERTIFICATE_ARN set (see README.md, Day 2)."
+fi
+if [ -n "$WAF_WEB_ACL_ARN" ]; then
+  echo "WAF web ACL attached: ${WAF_WEB_ACL_ARN}"
+else
+  echo "No WAF is attached yet (WAF_WEB_ACL_ARN is empty) -- the site has no rate limit or managed-rule filtering."
+  echo "Run ./deploy-waf.sh, then re-run this script with WAF_WEB_ACL_ARN set (see README.md, Day 4)."
+fi
+if [ -n "$LOG_BUCKET" ] && [ "$LOG_BUCKET" != "None" ]; then
+  echo "Access logs bucket: ${LOG_BUCKET} (cloudfront/ and s3-access/ prefixes)"
 fi
 if [ -n "$ZONE_ID" ] && [ "$ZONE_ID" != "None" ]; then
   echo "Hosted zone id: ${ZONE_ID}"

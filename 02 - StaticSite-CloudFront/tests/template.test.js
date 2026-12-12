@@ -1,6 +1,6 @@
 'use strict';
 /**
- * Tests for the Static Site on S3 + CloudFront case (Days 1-3).
+ * Tests for the Static Site on S3 + CloudFront case (Days 1-4).
  *
  * No new dependencies: the template is parsed by the small YAML-subset
  * parser below (maps, lists, lists of maps, scalars, !Ref/!Sub/!GetAtt tags
@@ -195,7 +195,7 @@ test('SPA fallback: 403 and 404 both return /index.html with a 200', () => {
 });
 
 test('outputs expose bucket name, distribution id and domain', () => {
-  for (const key of ['BucketName', 'DistributionId', 'DistributionDomainName', 'SiteURL', 'HostedZoneId', 'CustomDomainURL']) {
+  for (const key of ['BucketName', 'DistributionId', 'DistributionDomainName', 'SiteURL', 'HostedZoneId', 'CustomDomainURL', 'LogBucketName']) {
     assert.ok(doc.Outputs[key], `missing output ${key}`);
     assert.ok(String(doc.Outputs[key].Value).length > 0, `empty output ${key}`);
   }
@@ -204,7 +204,7 @@ test('outputs expose bucket name, distribution id and domain', () => {
 
 // --- Day 2: custom domain + ACM + Route 53 ---------------------------------
 test('Day 2 parameters: CertificateArn and HostedZoneId are optional', () => {
-  for (const key of ['BucketPrefix', 'DomainName', 'CertificateArn', 'HostedZoneId', 'PriceClass']) {
+  for (const key of ['BucketPrefix', 'DomainName', 'CertificateArn', 'HostedZoneId', 'PriceClass', 'WafWebAclArn', 'LogRetentionDays']) {
     assert.ok(doc.Parameters[key], `missing parameter ${key}`);
   }
   assert.equal(doc.Parameters.CertificateArn.Default, '');
@@ -414,7 +414,77 @@ test('Day 3 site: stylesheet is a content-hashed asset, linked from index.html',
   assert.match(css.toString(), /Wattle|bakery|#7a4a21/, 'the extracted stylesheet must be the site CSS');
 });
 
-test('Day 3 package.json describes Day 3', () => {
-  assert.match(PACKAGE_JSON.description, /Day 3/);
-  assert.match(PACKAGE_JSON.description, /cache|invalidat/i);
+test('Day 4 package.json describes Day 4', () => {
+  assert.match(PACKAGE_JSON.description, /Day 4/);
+  assert.match(PACKAGE_JSON.description, /WAF|logging/i);
+});
+
+// --- Day 4: WAF + access logging -------------------------------------------
+test('Day 4 parameters: WafWebAclArn optional, log retention defaults to 90', () => {
+  assert.equal(doc.Parameters.WafWebAclArn.Default, '');
+  assert.equal(doc.Parameters.LogRetentionDays.Default, 90);
+  assert.equal(doc.Parameters.LogRetentionDays.Type, 'Number');
+});
+
+test('Day 4 distribution: WebACLId only when a web ACL ARN is passed in', () => {
+  assert.match(String(doc.Conditions.HasWaf), /WafWebAclArn/);
+  const cfg = distribution.Properties.DistributionConfig;
+  assert.match(String(cfg.WebACLId), /HasWaf/);
+  assert.match(String(cfg.WebACLId), /WafWebAclArn/);
+  assert.match(String(cfg.WebACLId), /AWS::NoValue/);
+});
+
+test('Day 4 log bucket is separate, private, and ACL-enabled for log delivery', () => {
+  const logBucket = resources.LogBucket;
+  assert.equal(logBucket.Type, 'AWS::S3::Bucket');
+  assert.match(String(logBucket.Properties.BucketName), /-logs-/);
+  assert.deepEqual(logBucket.Properties.PublicAccessBlockConfiguration, {
+    BlockPublicAcls: true,
+    BlockPublicPolicy: true,
+    IgnorePublicAcls: true,
+    RestrictPublicBuckets: true,
+  });
+  // CloudFront standard log delivery writes via ACL: ownership must NOT be
+  // BucketOwnerEnforced here, unlike the site bucket.
+  assert.equal(logBucket.Properties.OwnershipControls.Rules[0].ObjectOwnership, 'BucketOwnerPreferred');
+  assert.equal(logBucket.Properties.AccessControl, 'LogDeliveryWrite');
+  const sse = logBucket.Properties.BucketEncryption.ServerSideEncryptionConfiguration[0];
+  assert.equal(sse.ServerSideEncryptionByDefault.SSEAlgorithm, 'AES256');
+});
+
+test('Day 4 log bucket lifecycle expires both log prefixes after retention', () => {
+  const rules = resources.LogBucket.Properties.LifecycleConfiguration.Rules;
+  const byPrefix = Object.fromEntries(rules.map((r) => [r.Prefix, r]));
+  for (const prefix of ['cloudfront/', 's3-access/']) {
+    assert.ok(byPrefix[prefix], `missing lifecycle rule for ${prefix}`);
+    assert.equal(byPrefix[prefix].Status, 'Enabled');
+    assert.match(String(byPrefix[prefix].ExpirationInDays), /LogRetentionDays/);
+    assert.equal(byPrefix[prefix].AbortIncompleteMultipartUpload.DaysAfterInitiation, 7);
+  }
+});
+
+test('Day 4 distribution: standard access logging to the log bucket, no cookies', () => {
+  const logging = distribution.Properties.DistributionConfig.Logging;
+  assert.match(String(logging.Bucket), /LogBucket/);
+  assert.match(String(logging.Bucket), /s3\.amazonaws\.com/);
+  assert.equal(logging.IncludeCookies, false);
+  assert.equal(logging.Prefix, 'cloudfront/');
+});
+
+test('Day 4 site bucket: S3 access logs go to the log bucket, not itself', () => {
+  const logging = bucket.Properties.LoggingConfiguration;
+  assert.match(String(logging.DestinationBucketName), /LogBucket/);
+  assert.doesNotMatch(String(logging.DestinationBucketName), /SiteBucket/);
+  assert.equal(logging.LogFilePrefix, 's3-access/');
+  assert.match(String(doc.Outputs.LogBucketName.Value), /LogBucket/);
+  assert.match(String(doc.Outputs.WafWebAclArn.Value), /HasWaf/);
+});
+
+test('Day 4 deploy.sh: passes WAF ARN, warns when unset, prints log bucket', () => {
+  assert.ok(DEPLOY_SH.includes('WafWebAclArn='), 'deploy.sh missing WafWebAclArn override');
+  assert.match(DEPLOY_SH, /WAF_WEB_ACL_ARN="\$\{WAF_WEB_ACL_ARN:-\}"/, 'WAF ARN must default to empty');
+  assert.match(DEPLOY_SH, /No WAF is attached yet/);
+  assert.ok(DEPLOY_SH.includes('deploy-waf.sh'), 'deploy.sh should point at deploy-waf.sh');
+  assert.ok(DEPLOY_SH.includes("OutputKey=='LogBucketName'"), 'deploy.sh should read LogBucketName');
+  assert.doesNotMatch(DEPLOY_SH, /arn:aws:wafv2:/, 'no real web ACL ARN baked in');
 });

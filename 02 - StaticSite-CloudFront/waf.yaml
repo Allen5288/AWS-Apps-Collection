@@ -1,0 +1,84 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "AWS WAF web ACL for the static site CloudFront distribution (Day 4). Deploy this stack in us-east-1 ONLY - a web ACL with Scope CLOUDFRONT must be created in us-east-1, and a CloudFormation stack is single-region, so the web ACL cannot live in the main stack (ap-southeast-2), same as the ACM certificate in cert.yaml."
+
+Parameters:
+  RateLimitPer5Minutes:
+    Type: Number
+    Default: 2000
+    MinValue: 10
+    MaxValue: 20000000
+    Description: "Maximum requests from one IP address in any 5-minute window before WAF blocks that IP. 2000 (about 6-7 requests/second sustained) is far above a human browsing a small-business site, but stops a single-IP flood or scraper. Raise it if many real visitors share one NAT address (an office or school)."
+
+Resources:
+  SiteWebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub "${AWS::StackName}-site-waf"
+      # CLOUDFRONT scope is what makes this attachable to a distribution,
+      # and it is also why this stack must run in us-east-1.
+      Scope: CLOUDFRONT
+      Description: "Basic protection for the static site distribution - per-IP rate limit plus two AWS managed rule groups. Everything else is allowed."
+      DefaultAction:
+        Allow: {}
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub "${AWS::StackName}-site-waf"
+      Rules:
+        # Priority 0 - cheapest check first: one IP flooding the site.
+        # Rate-based rules count over a rolling 5-minute window; the IP is
+        # blocked while it stays over the limit, then allowed again.
+        - Name: RateLimitPerIp
+          Priority: 0
+          Action:
+            Block: {}
+          Statement:
+            RateBasedStatement:
+              Limit: !Ref RateLimitPer5Minutes
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: RateLimitPerIp
+        # Priority 1 - AWS-maintained core protections (common exploits,
+        # bad user agents, oversized requests and similar). OverrideAction
+        # None means each rule inside the group keeps its own action
+        # (mostly Block) instead of being forced to Count.
+        - Name: AWSManagedRulesCommonRuleSet
+          Priority: 1
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: AWSManagedRulesCommonRuleSet
+        # Priority 2 - requests carrying known-bad inputs (for example
+        # patterns from recent vulnerabilities). Also AWS-maintained, so it
+        # updates without a template change.
+        - Name: AWSManagedRulesKnownBadInputsRuleSet
+          Priority: 2
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesKnownBadInputsRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: AWSManagedRulesKnownBadInputsRuleSet
+      Tags:
+        - Key: Project
+          Value: StaticSite-CloudFront
+
+Outputs:
+  WebAclArn:
+    Description: "ARN of the web ACL. Pass it as WafWebAclArn when re-running the main deploy.sh (CloudFront identifies a WAFv2 web ACL by ARN, not by id)."
+    Value: !GetAtt SiteWebAcl.Arn
+  WebAclId:
+    Description: "Id of the web ACL, for looking it up in the WAF console (us-east-1, CloudFront scope)."
+    Value: !Ref SiteWebAcl
