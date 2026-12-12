@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: "Static site on S3 + CloudFront (Day 3) - private bucket, Origin Access Control, cache behaviour, SPA-style 404 fallback, custom domain via ACM (us-east-1) + Route 53 alias record, cache tuning (long TTLs for content-hashed assets). Demo case, no real traffic yet."
+Description: "Static site on S3 + CloudFront (Day 4) - private bucket, Origin Access Control, cache behaviour, SPA-style 404 fallback, custom domain via ACM (us-east-1) + Route 53 alias record, cache tuning (long TTLs for content-hashed assets), WAF web ACL attached when WafWebAclArn is set (web ACL itself lives in us-east-1, see waf.yaml), CloudFront + S3 access logging to a separate log bucket with 90-day lifecycle expiry. Demo case, no real traffic yet."
 
 Parameters:
   BucketPrefix:
@@ -27,6 +27,17 @@ Parameters:
       - "PriceClass_All"
     Description: "CloudFront price class. PriceClass_100 (US/Canada/Europe) is cheapest; All serves from every edge including Sydney."
 
+  WafWebAclArn:
+    Type: String
+    Default: ""
+    Description: "Optional ARN of a WAFv2 web ACL with CLOUDFRONT scope, created in us-east-1 (see waf.yaml, deployed with deploy-waf.sh). Leave empty for no WAF - the site still deploys, it just has no rate limit or managed-rule filtering. WAF is not free (about US$8/month at small-site traffic), which is why it is opt-in."
+  LogRetentionDays:
+    Type: Number
+    Default: 90
+    MinValue: 1
+    MaxValue: 3650
+    Description: "Days to keep CloudFront and S3 access logs in the log bucket before the lifecycle rule expires them. 90 days covers a quarterly review of who visited and what was requested."
+
 Conditions:
   HasDomain: !Not [!Equals [!Ref DomainName, ""]]
   HasCertificate: !Not [!Equals [!Ref CertificateArn, ""]]
@@ -38,12 +49,19 @@ Conditions:
   # Only create a hosted zone when a domain is set and no existing zone id
   # was passed in.
   CreateHostedZone: !And [HasDomain, !Not [!Equals [!Ref HostedZoneId, ""]]]
+  # WAF is opt-in: only attach a web ACL when its ARN was passed in.
+  HasWaf: !Not [!Equals [!Ref WafWebAclArn, ""]]
 
 Resources:
   SiteBucket:
     Type: AWS::S3::Bucket
     Properties:
       BucketName: !Sub "${BucketPrefix}-${AWS::AccountId}-${AWS::Region}"
+      # Day 4 - S3 server access logs go to the separate log bucket,
+      # never to this bucket (a bucket logging to itself loops).
+      LoggingConfiguration:
+        DestinationBucketName: !Ref LogBucket
+        LogFilePrefix: s3-access/
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
@@ -58,6 +76,53 @@ Resources:
       OwnershipControls:
         Rules:
           - ObjectOwnership: BucketOwnerEnforced
+
+  # Day 4 - separate bucket for access logs: CloudFront standard logs
+  # (cloudfront/ prefix) and S3 server access logs for the site bucket
+  # (s3-access/ prefix). Kept apart from the site bucket so log delivery
+  # can never overwrite site content and the two can have different
+  # retention. Two deliberate differences from SiteBucket:
+  #   - Ownership is BucketOwnerPreferred, not BucketOwnerEnforced:
+  #     CloudFront standard (legacy) log delivery writes through the
+  #     bucket ACL, so ACLs must stay enabled on this bucket or logs
+  #     silently never arrive. AccessControl LogDeliveryWrite grants the
+  #     S3 log-delivery group write access; CloudFront adds its own
+  #     log-delivery grant when logging is switched on.
+  #   - Encryption is SSE-S3 (AES256), not KMS: log delivery services
+  #     cannot write to a KMS-encrypted bucket without extra key policy.
+  # Block Public Access is still fully on - logs contain visitor IPs and
+  # requested URLs, so this bucket is private like the site bucket.
+  LogBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${BucketPrefix}-logs-${AWS::AccountId}-${AWS::Region}"
+      AccessControl: LogDeliveryWrite
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerPreferred
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireCloudFrontLogs
+            Status: Enabled
+            Prefix: cloudfront/
+            ExpirationInDays: !Ref LogRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: ExpireS3AccessLogs
+            Status: Enabled
+            Prefix: s3-access/
+            ExpirationInDays: !Ref LogRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
 
   SiteOriginAccessControl:
     Type: AWS::CloudFront::OriginAccessControl
@@ -79,6 +144,17 @@ Resources:
         HttpVersion: http2
         Aliases: !If [UseCustomDomain, [!Ref DomainName], !Ref "AWS::NoValue"]
         ViewerCertificate: !If [HasCertificate, {AcmCertificateArn: !Ref CertificateArn, SslSupportMethod: sni-only, MinimumProtocolVersion: TLSv1.2_2021}, {CloudFrontDefaultCertificate: true}]
+        # Day 4 - WAF web ACL (us-east-1, CLOUDFRONT scope, see waf.yaml).
+        # Attached only when WafWebAclArn is set; CloudFront identifies a
+        # WAFv2 web ACL by ARN.
+        WebACLId: !If [HasWaf, !Ref WafWebAclArn, !Ref "AWS::NoValue"]
+        # Day 4 - standard access logging to the separate log bucket.
+        # Cookies are not logged (the site sets none, and logging them
+        # would only collect personal data for no benefit).
+        Logging:
+          Bucket: !Sub "${LogBucket}.s3.amazonaws.com"
+          IncludeCookies: false
+          Prefix: cloudfront/
         Origins:
           - Id: S3Origin
             DomainName: !GetAtt SiteBucket.RegionalDomainName
@@ -209,3 +285,9 @@ Outputs:
   CustomDomainURL:
     Description: "Site URL on the custom domain, once the ACM certificate is attached. Empty until both DomainName and CertificateArn are set."
     Value: !If [UseCustomDomain, !Sub "https://${DomainName}", ""]
+  LogBucketName:
+    Description: "Name of the separate S3 bucket holding CloudFront and S3 access logs (cloudfront/ and s3-access/ prefixes, expired after LogRetentionDays)."
+    Value: !Ref LogBucket
+  WafWebAclArn:
+    Description: "ARN of the WAF web ACL attached to the distribution. Empty when no WAF is attached."
+    Value: !If [HasWaf, !Ref WafWebAclArn, ""]

@@ -4,7 +4,10 @@ Host a small-business website as static files on S3, served worldwide through
 CloudFront. The bucket is private — nobody can read it directly — and only the
 CloudFront distribution can fetch objects from it, via Origin Access Control
 (OAC). One script deploys the stack, syncs the site with per-type cache
-headers, and invalidates exactly the paths that changed.
+headers, and invalidates exactly the paths that changed. Day 4 adds an
+optional AWS WAF web ACL in front of the distribution and access logging
+(CloudFront + S3) into a separate log bucket that expires logs after
+90 days.
 
 ## What this is for
 
@@ -183,6 +186,9 @@ Calculator before budgeting.
 | ACM public certificate | $0.00 — public certificates are free |
 | Route 53 hosted zone | $0.50 / month per zone |
 | Route 53 queries | First 1B queries / month $0.40 / million |
+| WAF web ACL (Day 4, optional) | $5.00 / month |
+| WAF rules / rule groups (Day 4) | $1.00 / month each (this template: 3) |
+| WAF requests (Day 4) | $0.60 / 1M requests |
 
 Worked example — 10,000 visits a month, ~50 KB of page + assets each:
 
@@ -195,8 +201,17 @@ Worked example — 10,000 visits a month, ~50 KB of page + assets each:
 | Hosted zone | One Route 53 zone for the custom domain | $0.50 |
 | Certificate | ACM public certificate | $0.00 |
 
+With the Day 4 WAF attached, add 5 + 3×1 + 10,000×0.60/1M ≈ $8.01/month
+(log storage is a few MB, ≈ $0.00 at this size). WAF prices checked
+13 Dec 2026; AWS has announced WAF pricing changes from 1 Feb 2027
+(per-protected-resource instead of per-ACL/per-rule) — verify before
+budgeting. WAF is the first real fixed cost in this case, which is why
+it is opt-in.
+
 Total ≈ **$0.00/month** without a custom domain, **$0.50/month** with one
-(the hosted zone is the only charge at this size), inside the always-free
+(the hosted zone is the only charge at this size), and ≈ **$8.01/month**
+without a domain / **$8.51/month** with one when the WAF is attached,
+inside the always-free
 CloudFront allowances (1 TB egress + 10M requests a month, not just the
 first year).
 The bill only starts when traffic passes 1 TB/month — at that point egress
@@ -212,10 +227,10 @@ in this environment (see below).
 
 ```bash
 npm test
-# or: node --test tests/template.test.js tests/cert.test.js
+# or: node --test tests/template.test.js tests/cert.test.js tests/waf.test.js
 ```
 
-35 tests, all passing. They parse `template.yaml` with a small hand-rolled
+50 tests, all passing (34 template + 8 cert + 8 waf). They parse `template.yaml` with a small hand-rolled
 YAML-subset parser in the test file (maps, lists, lists of maps, scalars;
 `!Ref`/`!Sub`/`!GetAtt` kept as strings) — no YAML dependency was added
 just for tests, and the parser throws instead of silently passing if the
@@ -399,7 +414,72 @@ deploys would skip invalidations, so the first real deploy should be
 watched for the "Changed paths:" line. The `/*`-is-one-path pricing note
 is from the published CloudFront pricing page (checked 10 Dec 2026).
 
-## Static Site on S3 + CloudFront — build plan (case 3 of 5)
+## 2026-12-13 — Day 4: WAF web ACL + access logging (case 4 of 5)
+
+Day 4 puts a bouncer in front of the site and starts keeping a visitor
+log. The WAF web ACL rate-limits any single IP and applies two AWS
+managed rule groups; CloudFront and S3 access logs land in a separate
+log bucket that expires them after 90 days. Both halves have a region or
+permissions trap, and both traps are the interesting part.
+
+**What changed**
+
+- `waf.yaml` + `deploy-waf.sh` (new) — one WAFv2 web ACL, `Scope:
+  CLOUDFRONT`, deployed in **us-east-1** because that is the only region
+  a CloudFront-scope web ACL can be created in (same single-region-stack
+  problem as the Day 2 certificate, same solution). Rules, in priority
+  order: a per-IP rate limit (2,000 requests per 5 minutes, a parameter),
+  `AWSManagedRulesCommonRuleSet`, and
+  `AWSManagedRulesKnownBadInputsRuleSet`, the managed groups keeping their
+  own actions (`OverrideAction: None`, not Count). Default action Allow;
+  sampled requests and CloudWatch metrics on the ACL and every rule, so a
+  block can be explained afterwards.
+- `template.yaml` — new optional `WafWebAclArn` parameter; the
+  distribution's `WebACLId` is set only when it is passed in, so the site
+  still deploys with no WAF (WAF is the first fixed cost in this case,
+  about US$8/month — see Cost — so it is opt-in, not default). New
+  `LogBucket`: separate from the site bucket, Block Public Access fully
+  on, SSE-S3, lifecycle rules expiring `cloudfront/` and `s3-access/`
+  logs after `LogRetentionDays` (default 90). The distribution gains
+  standard access `Logging` to that bucket (`cloudfront/` prefix, cookies
+  not logged) and the site bucket gains `LoggingConfiguration` sending S3
+  server access logs to `s3-access/`. New outputs: `LogBucketName`,
+  `WafWebAclArn`.
+- The log bucket deliberately breaks the site bucket's pattern in one
+  place: ownership is `BucketOwnerPreferred`, not `BucketOwnerEnforced`,
+  with `AccessControl: LogDeliveryWrite`. CloudFront standard log
+  delivery writes through the bucket ACL, so a log bucket with ACLs
+  disabled silently receives nothing — the distribution looks correctly
+  configured and no logs ever arrive. Encryption stays SSE-S3 for the
+  same reason: log delivery cannot write to a KMS bucket without extra
+  key policy.
+- `deploy.sh` — passes `WafWebAclArn` through, prints the log bucket, and
+  says plainly when no WAF is attached yet, pointing at `deploy-waf.sh`
+  (same pattern as the Day 2 certificate warning).
+- `tests/waf.test.js` (new, 8 tests) covers `waf.yaml` + `deploy-waf.sh`;
+  `tests/template.test.js` grows 27 → 34 (WAF gating, log bucket privacy
+  and ACL ownership, lifecycle expiry for both prefixes, CloudFront and
+  S3 logging targets, deploy.sh Day 4 behaviour). `package.json` runs all
+  three suites: 50 tests in total.
+- Cost: logging is effectively free at this size (a few MB of logs in S3).
+  WAF is not: about US$8.01/month at the worked-example traffic, taking
+  the total to roughly US$8.51/month with a custom domain. That is the
+  honest trade for rate limiting and managed rules on a static site, and
+  why attaching it is a deliberate step.
+
+**Honest limit:** no deploy has been run against a real AWS account, so
+the web ACL, the log delivery grants and the lifecycle rules are
+validated by reading and by the tests, not by live traffic. In
+particular, CloudFront adding its log-delivery grant to the bucket ACL
+when logging is switched on is the documented behaviour, but it is
+unproven here until the first real deploy — check that objects actually
+appear under `cloudfront/` after some visits. Standard logs are delayed
+(not real-time) and S3 server access logging is best-effort, so neither
+is an audit-grade record. WAF prices are published list prices checked
+13 Dec 2026, not a measured bill, and AWS has announced a WAF pricing
+change from 1 Feb 2027.
+
+## Static Site on S3 + CloudFront — build plan (case 4 of 5)
 
 Day 1 (done 2026-12-10): template + deploy script + sample site — private
 bucket, OAC, distribution, SPA fallback, 13 tests. Not yet deployed
@@ -416,12 +496,18 @@ behaviour with 1-year TTLs, content-hashed stylesheet. 35 tests. Not yet
 deployed against a real account — the dry-run diff is verified against a
 stubbed `aws` CLI only.
 
-Day 4: WAF + access logging — a basic WAF web ACL on the distribution and
-S3 access logs for the bucket, with the log bucket kept separate.
+Day 4 (done 2026-12-13): WAF + access logging — optional WAF web ACL
+(us-east-1, CLOUDFRONT scope; per-IP rate limit + two AWS managed rule
+groups) attached only when its ARN is passed in, CloudFront standard logs
+and S3 server access logs into a separate log bucket with 90-day
+lifecycle expiry. 50 tests. Not yet deployed against a real account — log
+delivery and the ACL grant are unproven until then.
 
 Day 5: cost + cleanup + case close — a real deploy (if credentials are
-available), measured first-month cost against the Day 1 estimate, the
-`delete-stack` cleanup path, and the case close-out.
+available), measured first-month cost against the Day 1 estimate
+(including the Day 4 WAF fixed cost), the `delete-stack` cleanup path for
+all three stacks (main, cert, WAF) and both buckets, and the case
+close-out.
 
 ## Contributing
 
