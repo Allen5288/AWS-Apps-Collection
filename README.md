@@ -79,6 +79,7 @@ A small-business website (demo bakery) hosted as static files: no servers, no da
 - Deploy script: validate template, deploy stack, sync site, invalidate only changed paths
 - Cache tuning (Day 3): per-type cache headers (1-day pages, 1-year immutable hashed assets), `assets/*` 1-year TTLs, `--full-invalidate` / `--no-invalidate` flags
 - WAF + access logging (Day 4): optional WAF web ACL (rate limit + managed rules, us-east-1) and CloudFront/S3 access logs to a separate log bucket with 90-day expiry
+- Cost + cleanup (Day 5, case finished): cost at five traffic levels ($0.50/month with a domain until free allowances are passed) and `cleanup.sh` removing all three stacks and both buckets in detach-first order (dry-run by default)
 
 **AWS Services Used**:
 
