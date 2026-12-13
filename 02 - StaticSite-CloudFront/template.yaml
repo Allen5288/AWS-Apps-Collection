@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: "Static site on S3 + CloudFront (Day 4) - private bucket, Origin Access Control, cache behaviour, SPA-style 404 fallback, custom domain via ACM (us-east-1) + Route 53 alias record, cache tuning (long TTLs for content-hashed assets), WAF web ACL attached when WafWebAclArn is set (web ACL itself lives in us-east-1, see waf.yaml), CloudFront + S3 access logging to a separate log bucket with 90-day lifecycle expiry. Demo case, no real traffic yet."
+Description: "Static site on S3 + CloudFront (Day 5, case complete) - private bucket, Origin Access Control, cache behaviour, SPA-style 404 fallback, custom domain via ACM (us-east-1) + Route 53 alias record, cache tuning (long TTLs for content-hashed assets), WAF web ACL attached when WafWebAclArn is set (web ACL itself lives in us-east-1, see waf.yaml), CloudFront + S3 access logging to a separate log bucket with 90-day lifecycle expiry. Demo case, no real traffic yet."
 
 Parameters:
   BucketPrefix:
@@ -48,7 +48,7 @@ Conditions:
   UseCustomDomain: !And [HasDomain, HasCertificate]
   # Only create a hosted zone when a domain is set and no existing zone id
   # was passed in.
-  CreateHostedZone: !And [HasDomain, !Not [!Equals [!Ref HostedZoneId, ""]]]
+  CreateHostedZone: !And [HasDomain, !Equals [!Ref HostedZoneId, ""]]
   # WAF is opt-in: only attach a web ACL when its ARN was passed in.
   HasWaf: !Not [!Equals [!Ref WafWebAclArn, ""]]
 
