@@ -7,7 +7,9 @@ CloudFront distribution can fetch objects from it, via Origin Access Control
 headers, and invalidates exactly the paths that changed. Day 4 adds an
 optional AWS WAF web ACL in front of the distribution and access logging
 (CloudFront + S3) into a separate log bucket that expires logs after
-90 days.
+90 days. Day 5 closes the case: cost at five traffic levels and a
+cleanup script that removes all three stacks and both buckets in the
+only order that works.
 
 ## What this is for
 
@@ -76,11 +78,15 @@ Viewer --HTTPS--> Route 53 alias record (example.com.au)
 | `cert.yaml` | Small separate template for the ACM certificate — deploy in us-east-1 only (see below). |
 | `deploy.sh` | Validates the template, deploys/updates the stack, syncs `site/` with per-type cache headers, creates a per-path invalidation for the files that changed (`--full-invalidate` forces `/*`, `--no-invalidate` skips it). |
 | `deploy-cert.sh` | Deploys `cert.yaml` in us-east-1 and waits for ACM DNS validation. |
+| `waf.yaml` + `deploy-waf.sh` | Day 4 WAF web ACL (us-east-1, CLOUDFRONT scope) and its deploy script. |
+| `cleanup.sh` | Day 5 teardown: dry-run by default, `--yes` detaches cert/WAF, deletes the cert and WAF stacks, empties both buckets (every version), then deletes the main stack. |
 | `site/index.html` | Demo bakery page (fictional business, labelled as such). |
 | `site/assets/main.b4f9abd5.css` | The page stylesheet, extracted from the inline `<style>` block. The name is content-hashed (first 8 hex of the file's SHA-256) — a changed stylesheet gets a new name, so the old path never needs invalidating. |
-| `tests/template.test.js` | 27 tests, Node built-in runner, no dependencies. |
+| `tests/template.test.js` | 34 tests, Node built-in runner, no dependencies. |
 | `tests/cert.test.js` | 8 tests for `cert.yaml` + `deploy-cert.sh`. |
-| `package.json` | `npm test` runs both suites with `node --test`. |
+| `tests/waf.test.js` | 8 tests for `waf.yaml` + `deploy-waf.sh`. |
+| `tests/cleanup.test.js` | 7 tests for `cleanup.sh`, run against a stubbed `aws` CLI. |
+| `package.json` | `npm test` runs all four suites with `node --test`. |
 
 ## Deploy
 
@@ -159,14 +165,45 @@ plainly that no certificate is attached yet and points you at
 `deploy-cert.sh` — the site keeps serving from the CloudFront domain
 until then.
 
-To remove everything:
+### Cleanup (Day 5)
 
 ```bash
-aws s3 rm "s3://<bucket-name>" --recursive --region ap-southeast-2
-aws cloudformation delete-stack --stack-name static-site-cloudfront --region ap-southeast-2
+./cleanup.sh          # dry run: prints the plan, changes nothing
+./cleanup.sh --yes    # actually delete everything
 ```
 
-(Empty the bucket first — CloudFormation cannot delete a non-empty bucket.)
+Deleting in the wrong order fails in three separate ways, so the script
+does it in this order:
+
+1. **Detach** — if a certificate or WAF web ACL is attached, the main
+   stack is updated with `CertificateArn` and `WafWebAclArn` cleared
+   (all other parameters keep their previous values). ACM will not
+   delete a certificate a distribution is using, and WAF will not delete
+   an associated web ACL.
+2. **Cert stack, then WAF stack** (both us-east-1). The cert stack owns
+   the ACM DNS validation records; a hosted zone cannot be deleted while
+   records other than NS/SOA remain, so they must leave the zone before
+   the main stack deletes a zone it created.
+3. **Empty both buckets — every version and delete marker.** The site
+   bucket has versioning on, so `aws s3 rm --recursive` only adds delete
+   markers and the bucket stays non-empty; CloudFormation then refuses
+   to delete it. Incomplete multipart uploads are aborted too.
+4. **Main stack** — distribution, OAC, both buckets, and the hosted zone
+   + alias record if this stack created the zone.
+
+Deliberately not deleted: a pre-existing hosted zone passed in as
+`HostedZoneId` (the stack does not own it; only the alias record goes,
+and the zone keeps costing $0.50/month until its owner removes it), and
+the domain registration / registrar delegation.
+
+Two honest wrinkles: CloudFront changes take minutes to propagate, so a
+delete can still say "in use" right after detaching — wait and re-run;
+and late log delivery can drop new objects into the log bucket after it
+was emptied, making the main stack delete fail on a non-empty bucket.
+Both are fixed by re-running `./cleanup.sh --yes`: stacks that are
+already gone are skipped. The detach step assumes the main stack was
+deployed with the current template's parameter set; if it predates a
+parameter, run `./deploy.sh` once first to bring it up to date.
 
 ## Cost — small site, ap-southeast-2 (Sydney)
 
@@ -223,14 +260,46 @@ Honest limit: this is list-price arithmetic, not a measured bill — there is
 no real traffic yet, and no deploy has been run against a real AWS account
 in this environment (see below).
 
+#### Cost at five traffic levels (Day 5)
+
+Same list prices as the table above, same assumptions stated plainly:
+50 KB transferred per visit, one HTTPS request per visit (page and
+assets counted together, as in the worked example), Australia/NZ egress
+at $0.114/GB after the 1 TB free allowance (1 TB treated as 1,000 GB),
+requests at $0.0125 per 10,000 after the 10M free allowance, one hosted
+zone at $0.50, storage/logs/invalidations ≈ $0 at these sizes, Route 53
+query charges excluded (resolver caching means queries are far fewer
+than visits; even 1M queries would add only $0.40). USD/month, with a
+custom domain:
+
+| Visits/month | Egress | Without WAF | With WAF (add $8 + $0.60/M requests) |
+|---|---|---|---|
+| 10,000 | 0.5 GB | $0.50 | $8.51 |
+| 100,000 | 5 GB | $0.50 | $8.56 |
+| 1,000,000 | 50 GB | $0.50 | $9.10 |
+| 10,000,000 | 500 GB | $0.50 | $14.50 |
+| 30,000,000 | 1,500 GB | $82.50 | $108.50 |
+
+The shape is the lesson: the bill is flat at $0.50 until traffic passes
+*both* free allowances, then egress ($57 of the $82.50 at 30M visits)
+and requests ($25) take over. WAF inverts that — a fixed ~$8 from the
+first visit, which is why it is opt-in for a brochure site and cheap
+insurance for a site that is actually attacked. Sensitivity: if a visit
+makes 5 requests instead of 1, egress is unchanged but request and WAF
+per-request charges multiply by 5, so the WAF column grows first.
+Without a custom domain, subtract the $0.50 hosted zone from every row.
+These are estimates from the stated rates, not quotes — verify in the
+AWS Pricing Calculator, and note the WAF pricing change announced from
+1 Feb 2027.
+
 ## Testing
 
 ```bash
 npm test
-# or: node --test tests/template.test.js tests/cert.test.js tests/waf.test.js
+# or: node --test tests/template.test.js tests/cert.test.js tests/waf.test.js tests/cleanup.test.js
 ```
 
-50 tests, all passing (34 template + 8 cert + 8 waf). They parse `template.yaml` with a small hand-rolled
+57 tests, all passing (34 template + 8 cert + 8 waf + 7 cleanup). They parse `template.yaml` with a small hand-rolled
 YAML-subset parser in the test file (maps, lists, lists of maps, scalars;
 `!Ref`/`!Sub`/`!GetAtt` kept as strings) — no YAML dependency was added
 just for tests, and the parser throws instead of silently passing if the
@@ -260,7 +329,14 @@ invalidation from a dry-run diff (including the `/index.html` → `/` rule,
 the no-change skip and the >200-paths `/*` fallback), the two sync steps
 set the right `Cache-Control` headers, the `--full-invalidate` /
 `--no-invalidate` flags work, and the stylesheet filename hash matches
-the CSS content it names. The `node --test tests/` directory form does not
+the CSS content it names. Day 5 adds `tests/cleanup.test.js` (7 tests): `cleanup.sh` runs against
+a stubbed `aws` CLI that logs every call, asserting the dry run mutates
+nothing, `--yes` deletes in detach → cert → WAF → empty-buckets → main
+order with a waiter after each delete, emptying removes object versions
+and delete markers (not just current objects) and aborts incomplete
+multipart uploads, already-gone stacks are skipped, and a missing main
+stack warns that bucket names are unknown instead of guessing. The
+`node --test tests/` directory form does not
 discover the file on Node 24 in this environment (it tries to load the
 directory as a module), so `npm test` names the files explicitly — that is
 a runner quirk, not a test failure.
@@ -479,7 +555,65 @@ is an audit-grade record. WAF prices are published list prices checked
 13 Dec 2026, not a measured bill, and AWS has announced a WAF pricing
 change from 1 Feb 2027.
 
-## Static Site on S3 + CloudFront — build plan (case 4 of 5)
+## 2026-12-14 — Day 5: cost scenarios + cleanup + case close (case 5 of 5)
+
+Day 5 finishes the case the way every infrastructure case should finish:
+what it costs at real traffic levels, and how to remove every trace of
+it so the bill actually stops. Cleanup turned out to be the most
+order-sensitive part of the whole case — three different AWS services
+refuse to delete things that are still attached to something else.
+
+**What changed**
+
+- `cleanup.sh` (new) — dry-run by default (prints the plan, changes
+  nothing); `--yes` executes: detach certificate/WAF by clearing those
+  parameters on the main stack, delete the cert stack then the WAF
+  stack in us-east-1, empty both buckets including every object version
+  and delete marker (versioning means `s3 rm --recursive` is not
+  enough) and abort incomplete multipart uploads, then delete the main
+  stack, waiting after each step. Stacks that are already gone are
+  skipped, so re-running after a partial failure is the recovery path.
+  A pre-existing hosted zone and the domain registration are
+  deliberately left alone and the script says so.
+- Cost — a five-level table (10k to 30M visits/month) built only from
+  the list prices already stated above, with assumptions written out:
+  $0.50/month flat with a domain until both CloudFront free allowances
+  are passed, ≈ $82.50 at 30M visits, WAF adding ~$8 fixed plus
+  per-request charges. No new prices were introduced and none of it is
+  a measured bill.
+- `template.yaml` — one real bug fixed: the `CreateHostedZone`
+  condition wrapped its `HostedZoneId` check in `!Not`, so it created
+  a hosted zone only when an existing zone id *was* passed in — the
+  opposite of its comment, the README and the deploy flow. The Day 2
+  test only asserted the condition mentioned `HasDomain` and
+  `HostedZoneId`, which the inverted form also satisfies; it now
+  asserts the exact condition string. Found by reading the condition
+  against its comment during the cleanup work, where zone ownership
+  decides what teardown may delete.
+- `tests/cleanup.test.js` (new, 7 tests, stubbed `aws` CLI);
+  `package.json` runs all four suites: 57 tests in total.
+
+**Case close-out.** Five days, one deployable pattern: private S3 +
+CloudFront OAC, custom domain with the certificate in us-east-1,
+per-path invalidation with split cache lifetimes, optional WAF +
+90-day access logs, and an ordered teardown. For the small business in
+the demo that is a fast site with no server to patch, $0.50/month at
+brochure-site traffic, and a documented way out. What is still unproven
+is everything that needs a real account: no deploy, certificate, WAF
+association, log delivery or cleanup has run against AWS from this
+environment, so the first real run should watch the invalidation path
+list (Day 3), confirm log objects arrive under `cloudfront/` (Day 4),
+and treat `./cleanup.sh` dry-run output as a checklist before `--yes`.
+
+**Honest limit:** the cleanup order, version-emptying and skip logic
+are verified against a stubbed `aws` CLI and the tests, not by deleting
+real resources. CloudFront propagation delay and late log delivery can
+both make a first `--yes` run fail part-way; the script is built to be
+re-run, but that recovery is also unproven against a real account. The
+cost table is arithmetic from stated list prices under stated
+assumptions, not a quote or a measured bill.
+
+## Static Site on S3 + CloudFront — build plan (case 5 of 5, finished)
 
 Day 1 (done 2026-12-10): template + deploy script + sample site — private
 bucket, OAC, distribution, SPA fallback, 13 tests. Not yet deployed
@@ -503,11 +637,13 @@ and S3 server access logs into a separate log bucket with 90-day
 lifecycle expiry. 50 tests. Not yet deployed against a real account — log
 delivery and the ACL grant are unproven until then.
 
-Day 5: cost + cleanup + case close — a real deploy (if credentials are
-available), measured first-month cost against the Day 1 estimate
-(including the Day 4 WAF fixed cost), the `delete-stack` cleanup path for
-all three stacks (main, cert, WAF) and both buckets, and the case
-close-out.
+Day 5 (done 2026-12-14): cost + cleanup + case close — cost at five
+traffic levels from the stated list prices, `cleanup.sh` removing all
+three stacks (main, cert, WAF) and both buckets in detach-first order,
+the inverted `CreateHostedZone` condition fixed, 57 tests. Case
+finished. Still not deployed against a real account — no credentials
+in this environment — so the cost table is an estimate and the cleanup
+path is verified against a stubbed `aws` CLI only.
 
 ## Contributing
 
