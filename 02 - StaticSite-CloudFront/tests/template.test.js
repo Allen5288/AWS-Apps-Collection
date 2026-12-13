@@ -1,6 +1,6 @@
 'use strict';
 /**
- * Tests for the Static Site on S3 + CloudFront case (Days 1-4).
+ * Tests for the Static Site on S3 + CloudFront case (Days 1-5).
  *
  * No new dependencies: the template is parsed by the small YAML-subset
  * parser below (maps, lists, lists of maps, scalars, !Ref/!Sub/!GetAtt tags
@@ -221,8 +221,12 @@ test('Day 2 conditions gate the domain on domain + certificate together', () => 
   assert.match(String(doc.Conditions.UseCustomDomain), /HasCertificate/);
   assert.match(String(doc.Conditions.UseCustomDomain), /!And/);
   // A hosted zone is only created when a domain is set and no zone id given.
-  assert.match(String(doc.Conditions.CreateHostedZone), /HasDomain/);
-  assert.match(String(doc.Conditions.CreateHostedZone), /HostedZoneId/);
+  // Exact string, not a substring match: wrapping the HostedZoneId check in
+  // !Not would invert it (create a zone only when one was passed in), which
+  // substring assertions cannot tell apart. That inversion was live until
+  // Day 5, when it was found by reading the condition against its comment.
+  assert.equal(String(doc.Conditions.CreateHostedZone),
+    '!And [HasDomain, !Equals [!Ref HostedZoneId, ""]]');
 });
 
 test('Day 2 distribution: aliases and cert only when domain + certificate', () => {
@@ -414,9 +418,9 @@ test('Day 3 site: stylesheet is a content-hashed asset, linked from index.html',
   assert.match(css.toString(), /Wattle|bakery|#7a4a21/, 'the extracted stylesheet must be the site CSS');
 });
 
-test('Day 4 package.json describes Day 4', () => {
-  assert.match(PACKAGE_JSON.description, /Day 4/);
-  assert.match(PACKAGE_JSON.description, /WAF|logging/i);
+test('Day 5 package.json describes Day 5', () => {
+  assert.match(PACKAGE_JSON.description, /Day 5/);
+  assert.match(PACKAGE_JSON.description, /cleanup/i);
 });
 
 // --- Day 4: WAF + access logging -------------------------------------------
