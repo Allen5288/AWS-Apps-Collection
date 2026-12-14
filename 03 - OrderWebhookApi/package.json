@@ -1,0 +1,1 @@
+{"description":"Order webhook API (API Gateway HTTP API + Lambda + DynamoDB, SAM). Day 1: idempotent order intake — validate, store exactly once, safe under webhook retries.","engines":{"node":">=18"},"license":"ISC","name":"03-order-webhook-api","private":true,"scripts":{"test":"node --test tests/orders.test.js tests/handler.test.js tests/template.test.js"},"version":"1.0.0"}
