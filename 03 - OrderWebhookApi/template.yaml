@@ -1,0 +1,123 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  Order webhook API for a small cafe / retail shop. A POS or online store
+  POSTs each order to API Gateway (HTTP API); a Lambda function validates it
+  and stores it in DynamoDB exactly once, however many times the webhook is
+  retried. Day 1 of 5: intake + idempotency only.
+
+Parameters:
+  WebhookSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: >-
+      Shared secret the POS sends as the x-webhook-secret header. HTTP APIs
+      do not support API keys, so the function checks this header itself.
+      Pass it at deploy time; never commit a real value to this repo.
+  StageName:
+    Type: String
+    Default: prod
+    AllowedValues: [prod, dev]
+    Description: API Gateway stage name.
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 10
+    # A webhook burst must not fan out without limit; 10 concurrent
+    # executions is far above a single shop's order rate and caps cost.
+    ReservedConcurrentExecutions: 10
+    Environment:
+      Variables:
+        ORDERS_TABLE: !Ref OrdersTable
+        WEBHOOK_SECRET: !Ref WebhookSecret
+        NODE_OPTIONS: --enable-source-maps
+
+Resources:
+  OrdersApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref StageName
+      # Default throttling for the whole API: a misbehaving sender gets
+      # 429s long before it can run up a bill. Tune per shop later.
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: >-
+          {"requestId":"$context.requestId","route":"$context.routeKey",
+          "status":"$context.status","responseLength":"$context.responseLength",
+          "integrationError":"$context.integrationErrorMessage"}
+
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      # Access logs carry no request body, so no order or customer data
+      # lands in logs. 14 days is enough to debug a sender integration.
+      RetentionInDays: 14
+
+  CreateOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: index.handler
+      Description: Validate one order webhook and store it exactly once.
+      Events:
+        CreateOrder:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /orders
+            Method: POST
+      Policies:
+        # Least privilege, written out instead of a managed policy: this
+        # function may only write a new item and read one item back (the
+        # duplicate check) on this one table. No Scan, no Delete, no Update.
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+              Resource: !GetAtt OrdersTable.Arn
+
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      # On-demand: a shop pays per request, nothing when closed, and there
+      # is no capacity to plan for the lunch rush.
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      # pk = SHOP#<shopId>, sk = ORDER#<orderId>. The conditional Put on
+      # that key is the idempotency guard; listing a shop's orders is one
+      # Query on the partition (added on Day 2).
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: Project
+          Value: order-webhook-api
+
+Outputs:
+  OrdersEndpoint:
+    Description: POST orders here (x-webhook-secret header required).
+    Value: !Sub 'https://${OrdersApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}/orders'
+  OrdersTableName:
+    Description: DynamoDB table holding one item per order.
+    Value: !Ref OrdersTable
+  CreateOrderFunctionName:
+    Description: Lambda function validating and storing orders.
+    Value: !Ref CreateOrderFunction
