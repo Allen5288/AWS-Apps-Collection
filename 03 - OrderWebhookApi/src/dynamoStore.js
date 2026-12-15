@@ -12,7 +12,8 @@ function createDynamoStore(tableName) {
   // eslint-disable-next-line global-require
   const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
   // eslint-disable-next-line global-require
-  const { DynamoDBDocumentClient, PutCommand, GetCommand } = require('@aws-sdk/lib-dynamodb');
+  const { DynamoDBDocumentClient, PutCommand, GetCommand, QueryCommand, UpdateCommand } =
+    require('@aws-sdk/lib-dynamodb');
 
   const doc = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
     marshallOptions: { removeUndefinedValues: true },
@@ -41,6 +42,52 @@ function createDynamoStore(tableName) {
         new GetCommand({ TableName: tableName, Key: { pk, sk }, ConsistentRead: true })
       );
       return result.Item || null;
+    },
+
+    // Day 2: every order in one shop's partition. Query pages at 1 MB,
+    // so follow LastEvaluatedKey until the partition is exhausted; a
+    // single shop's orders are far below that, and the handler sorts
+    // by receivedAt because the sort key cannot.
+    async listByShop(pk) {
+      const items = [];
+      let startKey;
+      do {
+        const result = await doc.send(
+          new QueryCommand({
+            TableName: tableName,
+            KeyConditionExpression: 'pk = :pk',
+            ExpressionAttributeValues: { ':pk': pk },
+            ExclusiveStartKey: startKey,
+          })
+        );
+        items.push(...(result.Items || []));
+        startKey = result.LastEvaluatedKey;
+      } while (startKey);
+      return items;
+    },
+
+    // Conditional on the status we read: if another screen moved the
+    // order first, the condition fails and we return null instead of
+    // overwriting their move. `status` is a DynamoDB reserved word,
+    // hence the #status alias.
+    async updateStatus(pk, sk, from, to, atIso) {
+      try {
+        const result = await doc.send(
+          new UpdateCommand({
+            TableName: tableName,
+            Key: { pk, sk },
+            UpdateExpression: 'SET #status = :to, statusUpdatedAt = :at',
+            ConditionExpression: '#status = :from',
+            ExpressionAttributeNames: { '#status': 'status' },
+            ExpressionAttributeValues: { ':from': from, ':to': to, ':at': atIso },
+            ReturnValues: 'ALL_NEW',
+          })
+        );
+        return result.Attributes || null;
+      } catch (err) {
+        if (err.name === 'ConditionalCheckFailedException') return null;
+        throw err;
+      }
     },
   };
 }
