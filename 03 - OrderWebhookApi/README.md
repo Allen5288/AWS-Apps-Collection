@@ -11,9 +11,9 @@ of a Lambda function that validates each order and stores it in DynamoDB
 
 A small business that needs one trustworthy list of orders without running a
 server. The demo shop is fictional (Wattle & Crumb, Newtown — the same bakery
-as the static-site case, now taking orders). Day 1 is intake only: accept,
-validate, de-duplicate, store. Reading orders back, notifying the kitchen and
-operating the thing come on Days 2–5.
+as the static-site case, now taking orders). Day 1 was intake: accept,
+validate, de-duplicate, store. Day 2 adds the read side and the status
+flow; notifying the kitchen and operating the thing come on Days 3–5.
 
 ## Architecture
 
@@ -44,8 +44,14 @@ DynamoDB (on-demand, PITR, encrypted)
   secret is a `NoEcho` CloudFormation parameter passed at deploy time — it is
   never committed to this repo. A missing configured secret fails closed.
 - **Least privilege, written out.** The function's policy allows only
-  `dynamodb:PutItem` and `dynamodb:GetItem` on this one table (the read is
-  the duplicate check). No Scan, no Delete, no managed full-access policy.
+  `dynamodb:PutItem`, `GetItem`, `Query` (one shop's partition) and
+  conditional `UpdateItem` (the status move) on this one table. No Scan,
+  no Delete, no managed full-access policy.
+- **Status only moves forward.** `received -> preparing -> ready ->
+  collected`; skipping a step is allowed, going backwards or repeating
+  the current status is a `409`, and the update is conditional on the
+  status that was read, so two kitchen screens cannot overwrite each
+  other's move.
 - **Minimal personal data.** Only an optional customer name (for the pickup
   call-out) is stored. No phone, no email, and access logs carry no request
   body, so order data does not leak into logs.
@@ -54,7 +60,7 @@ DynamoDB (on-demand, PITR, encrypted)
   local tests run the real handler logic against an in-memory store with no
   `npm install`.
 
-## API contract (Day 1)
+## API contract (Days 1–2)
 
 `POST /orders` with header `x-webhook-secret: <secret>`:
 
@@ -86,6 +92,22 @@ Unknown fields are dropped rather than stored, `shopId`/`orderId` may not
 contain `#` (the key separator — otherwise one shop could forge another
 shop's partition), and an order is capped at 50 line items.
 
+Day 2 read/status routes (same `x-webhook-secret` header on every route —
+responses carry customer names, so reads are not public):
+
+| Route | Meaning |
+|---|---|
+| `GET /orders?shopId=...&limit=20&cursor=...` | Newest first. `limit` 1–50 (default 20); `nextCursor` is opaque, `null` at the end. |
+| `GET /orders/{orderId}?shopId=...` | One order, or `404`. |
+| `PATCH /orders/{orderId}/status?shopId=...` body `{"status":"ready"}` | Move status forward; `409` if backwards/repeated or changed by someone else, `400` for an unknown status, `404` for an unknown order. |
+
+Responses never include storage internals (`pk`, `sk`, `payloadHash`).
+Listing reads the shop's whole partition and sorts by `receivedAt` in the
+function, because the sort key (`ORDER#<orderId>`) cannot order by time.
+That is right-sized for one cafe; a shop whose partition outgrows it
+needs a GSI keyed by `receivedAt`, which is the documented next step
+rather than a bigger page.
+
 ## Files
 
 | File | What it is |
@@ -93,11 +115,13 @@ shop's partition), and an order is capped at 50 line items.
 | `template.yaml` | SAM template: HTTP API, Lambda function, DynamoDB table, access-log group, outputs. |
 | `src/orders.js` | Pure validation/normalisation, canonical-JSON payload hash, DynamoDB item builder. |
 | `src/handler.js` | `POST /orders` logic with injected store — auth, parse, validate, conditional write, duplicate/conflict handling. |
-| `src/dynamoStore.js` | DynamoDB store (conditional Put + consistent Get); SDK required lazily from the Lambda runtime. |
+| `src/readHandler.js` | Day 2: list (newest first, cursor pagination), get one, forward-only status updates. |
+| `src/dynamoStore.js` | DynamoDB store (conditional Put, consistent Get, partition Query, conditional status Update); SDK required lazily from the Lambda runtime. |
 | `src/index.js` | Lambda entry point; builds the handler once per execution environment. |
 | `deploy.sh` | `sam validate` + `sam deploy`; requires `WEBHOOK_SECRET` (≥16 chars) in the environment. |
 | `tests/orders.test.js` | 8 tests: validation, cents arithmetic, hash stability, key building. |
 | `tests/handler.test.js` | 7 tests: 201/200/409/400/401/500 paths against an in-memory store. |
+| `tests/readHandler.test.js` | 8 tests: ordering, pagination walk, validation, auth on reads, forward-only transitions. |
 | `tests/template.test.js` | 7 tests: template structure, least-privilege policy, `bash -n` on `deploy.sh`. |
 | `package.json` | `npm test` runs all three suites with `node --test`; no dependencies. |
 
@@ -127,7 +151,7 @@ npm test
 # or: node --test tests/orders.test.js tests/handler.test.js tests/template.test.js
 ```
 
-22 tests, all passing (8 orders + 7 handler + 7 template), Node built-in
+30 tests (8 orders + 7 handler + 8 read handler + 7 template), Node built-in
 runner, no dependencies and no AWS SDK installed. The handler tests inject an
 in-memory store with the same contract as the DynamoDB store
 (`putIfAbsent` returns `false` when the key exists), which is what makes the
@@ -186,11 +210,13 @@ Day 1 (done 2026-12-15): idempotent intake — SAM template (HTTP API + Lambda
 secret-header auth, least-privilege policy, 22 tests. Not deployed against a
 real account.
 
-Day 2: read side — `GET /orders?shopId=...` listing a shop's orders from its
-partition (newest first) and `GET /orders/{orderId}` for one order, plus a
-status update (`received -> preparing -> ready -> collected`) guarded so a
-status can only move forward. Tests for ordering, pagination and illegal
-transitions.
+Day 2 (done 2026-12-16): read side — `GET /orders?shopId=...` newest first
+with cursor pagination, `GET /orders/{orderId}`, and `PATCH
+/orders/{orderId}/status` guarded forward-only with a conditional update.
+Same secret on every route; storage internals never returned. 8 new tests
+(ordering, pagination walk, illegal transitions); template gained the
+three routes plus `Query`/`UpdateItem` on the one table. Still not
+deployed against a real account.
 
 Day 3: notify the kitchen — publish each new order to SQS (with a dead-letter
 queue) so a notification worker can retry independently of intake; a
@@ -206,6 +232,25 @@ published list prices (stated as estimates, not a measured bill), a cleanup
 script that removes the stack and table in the right order (dry-run by
 default), and a close-out of what is proven locally vs what still needs a
 real account.
+
+## 2026-12-16 — Day 2: read side + status flow (case 2 of 5)
+
+The kitchen can now see orders and move them along. `src/readHandler.js`
+lists a shop's orders newest first with an opaque cursor (the last
+order's `receivedAt` + `orderId`, so same-second orders paginate without
+repeats or gaps), reads one order, and moves status forward only —
+backwards or repeated moves are a `409` naming the current status, and
+the DynamoDB update is conditional on the status that was read, so a
+second screen moving the same order first wins cleanly instead of being
+overwritten. Reads need the same secret as writes because responses
+carry customer names. The template adds the three routes and exactly two
+new permissions (`Query`, `UpdateItem`) on the one table.
+
+Honest limits: still not deployed against a real AWS account, so the
+Query/conditional-update behaviour is verified against an in-memory
+store with the same contract, not live DynamoDB. Listing reads the whole
+shop partition and sorts in the function — fine for one cafe, and the
+README names the GSI fix for when it is not.
 
 ## Contributing
 

@@ -4,7 +4,8 @@ Description: >-
   Order webhook API for a small cafe / retail shop. A POS or online store
   POSTs each order to API Gateway (HTTP API); a Lambda function validates it
   and stores it in DynamoDB exactly once, however many times the webhook is
-  retried. Day 1 of 5: intake + idempotency only.
+  retried. Day 2 of 5: intake + idempotency, read side and a
+  forward-only status flow (received -> preparing -> ready -> collected).
 
 Parameters:
   WebhookSecret:
@@ -65,7 +66,7 @@ Resources:
     Properties:
       CodeUri: src/
       Handler: index.handler
-      Description: Validate one order webhook and store it exactly once.
+      Description: Store orders exactly once; list/read them and move status forward.
       Events:
         CreateOrder:
           Type: HttpApi
@@ -73,15 +74,36 @@ Resources:
             ApiId: !Ref OrdersApi
             Path: /orders
             Method: POST
+        ListOrders:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /orders
+            Method: GET
+        GetOrder:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /orders/{orderId}
+            Method: GET
+        UpdateOrderStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /orders/{orderId}/status
+            Method: PATCH
       Policies:
-        # Least privilege, written out instead of a managed policy: this
-        # function may only write a new item and read one item back (the
-        # duplicate check) on this one table. No Scan, no Delete, no Update.
+        # Least privilege, written out instead of a managed policy: write
+        # a new item, read one item back (the duplicate check), Query one
+        # shop's partition (the list) and conditionally UpdateItem (the
+        # status move) — on this one table only. No Scan, no Delete.
         - Statement:
             - Effect: Allow
               Action:
                 - dynamodb:PutItem
                 - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:UpdateItem
               Resource: !GetAtt OrdersTable.Arn
 
   OrdersTable:
@@ -113,7 +135,7 @@ Resources:
 
 Outputs:
   OrdersEndpoint:
-    Description: POST orders here (x-webhook-secret header required).
+    Description: POST/GET orders here (x-webhook-secret header required on every route).
     Value: !Sub 'https://${OrdersApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}/orders'
   OrdersTableName:
     Description: DynamoDB table holding one item per order.
