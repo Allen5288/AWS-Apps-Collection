@@ -145,6 +145,12 @@ function toItem(order, receivedAtIso) {
     customerName: order.customerName,
     placedAt: order.placedAt,
     receivedAt: receivedAtIso,
+    // Day 3 kitchen notification lifecycle: pending (stored, not yet
+    // queued) -> enqueued (SQS accepted it) -> notified (consumer
+    // marked it). The pending state is what lets a sender retry
+    // recover a notification whose first publish failed.
+    notificationStatus: 'pending',
+    kitchenNotifiedAt: null,
     payloadHash: payloadHash(order),
   };
 }

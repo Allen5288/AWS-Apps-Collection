@@ -89,6 +89,69 @@ function createDynamoStore(tableName) {
         throw err;
       }
     },
+
+    // Day 3: pending -> enqueued, conditional so a concurrent retry
+    // (or the consumer racing ahead to 'notified') is never wound
+    // back. attribute_exists(pk) matters: UpdateItem on a missing key
+    // would otherwise create a stub item. A missing
+    // notificationStatus is a pre-Day-3 order and counts as pending.
+    async markNotificationEnqueued(pk, sk, atIso) {
+      try {
+        await doc.send(
+          new UpdateCommand({
+            TableName: tableName,
+            Key: { pk, sk },
+            UpdateExpression:
+              'SET notificationStatus = :enqueued, notificationEnqueuedAt = :at',
+            ConditionExpression:
+              'attribute_exists(pk) AND ' +
+              '(attribute_not_exists(notificationStatus) OR notificationStatus = :pending)',
+            ExpressionAttributeValues: {
+              ':enqueued': 'enqueued',
+              ':pending': 'pending',
+              ':at': atIso,
+            },
+          })
+        );
+        return true;
+      } catch (err) {
+        if (err.name === 'ConditionalCheckFailedException') return false;
+        throw err;
+      }
+    },
+
+    // Day 3 consumer mark. Returns 'notified', 'already-notified' or
+    // 'not-found' (see notifyHandler.js for how each is handled). The
+    // update is conditional on not already being notified, so two
+    // deliveries of the same SQS message cannot both claim the mark
+    // or move kitchenNotifiedAt.
+    async markKitchenNotified(pk, sk, atIso) {
+      const existing = await this.get(pk, sk);
+      if (!existing) return 'not-found';
+      if (existing.notificationStatus === 'notified') return 'already-notified';
+      try {
+        await doc.send(
+          new UpdateCommand({
+            TableName: tableName,
+            Key: { pk, sk },
+            UpdateExpression:
+              'SET notificationStatus = :notified, kitchenNotifiedAt = :at',
+            ConditionExpression:
+              'attribute_exists(pk) AND ' +
+              '(attribute_not_exists(notificationStatus) OR notificationStatus <> :notified)',
+            ExpressionAttributeValues: { ':notified': 'notified', ':at': atIso },
+          })
+        );
+        return 'notified';
+      } catch (err) {
+        if (err.name !== 'ConditionalCheckFailedException') throw err;
+        // Lost a race with a duplicate delivery: confirm, don't guess.
+        const after = await this.get(pk, sk);
+        if (!after) return 'not-found';
+        if (after.notificationStatus === 'notified') return 'already-notified';
+        throw err;
+      }
+    },
   };
 }
 
