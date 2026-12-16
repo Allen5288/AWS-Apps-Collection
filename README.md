@@ -95,7 +95,7 @@ A small-business website (demo bakery) hosted as static files: no servers, no da
 
 ### 03 - Order Webhook API
 
-**Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon DynamoDB
+**Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon DynamoDB, Amazon SQS
 **Architecture**: A POS or online store POSTs each order to a webhook endpoint; Lambda validates it and stores it in DynamoDB exactly once, however many times the webhook is retried
 
 A small cafe / retail shop takes orders from several systems, and each one retries its webhook when the network hiccups. This case builds the receiving end so one order can never land twice — and a sender reusing an order id for a different order gets a `409`, not a silent overwrite.
@@ -105,14 +105,17 @@ A small cafe / retail shop takes orders from several systems, and each one retri
 - Idempotent intake (Day 1): conditional DynamoDB write on `SHOP#<shopId>` / `ORDER#<orderId>` — first delivery `201`, exact retry `200 duplicate: true`, same id with different contents `409`
 - Money in integer cents, line items must sum to the total; unknown fields dropped, minimal personal data stored
 - Shared-secret header auth (HTTP APIs do not support API keys), constant-time compare, secret as a `NoEcho` parameter — never committed
-- Least-privilege function policy (`PutItem` + `GetItem` on the one table), API throttling, capped Lambda concurrency, 14-day access logs with no request body
-- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (22 tests)
+- Read side + forward-only status flow (Day 2): list newest first with cursor pagination, get one, `received -> preparing -> ready -> collected` guarded by a conditional update
+- Kitchen notification (Day 3): intake publishes each new order once to a standard SQS queue; a consumer Lambda marks it notified idempotently, poison messages reach a dead-letter queue after 3 receives, and a failed publish is recovered by the sender's exact retry
+- Least-privilege function policies (table-scoped DynamoDB actions; `SendMessage` on the kitchen queue only), API throttling, capped Lambda concurrency, 14-day access logs with no request body
+- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (42 tests)
 
 **AWS Services Used**:
 
 - API Gateway (HTTP API)
 - AWS Lambda (Compute)
 - Amazon DynamoDB (Database)
+- Amazon SQS (Kitchen notification queue + dead-letter queue)
 - Amazon CloudWatch Logs (Access logs)
 
 [📖 View Project Details](./03%20-%20OrderWebhookApi/README.md)
@@ -146,7 +149,7 @@ This collection demonstrates the following AWS services:
 | AWS Lambda | Serverless compute | All projects |
 | Amazon DynamoDB | NoSQL database | 00 - Async User Register API, 03 - Order Webhook API |
 | Amazon SNS | Pub/Sub messaging | 00 - Async User Register API |
-| Amazon SQS | Message queuing | 00 - Async User Register API |
+| Amazon SQS | Message queuing | 00 - Async User Register API, 03 - Order Webhook API |
 | API Gateway | HTTP/WebSocket APIs | All projects |
 | Amazon S3 | Object storage | 01 - Social Post App |
 

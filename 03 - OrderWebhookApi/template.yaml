@@ -4,8 +4,9 @@ Description: >-
   Order webhook API for a small cafe / retail shop. A POS or online store
   POSTs each order to API Gateway (HTTP API); a Lambda function validates it
   and stores it in DynamoDB exactly once, however many times the webhook is
-  retried. Day 2 of 5: intake + idempotency, read side and a
-  forward-only status flow (received -> preparing -> ready -> collected).
+  retried. Day 3 of 5: intake + idempotency, read side, a forward-only
+  status flow (received -> preparing -> ready -> collected), and a
+  kitchen notification per new order via SQS with a dead-letter queue.
 
 Parameters:
   WebhookSecret:
@@ -33,8 +34,6 @@ Globals:
     ReservedConcurrentExecutions: 10
     Environment:
       Variables:
-        ORDERS_TABLE: !Ref OrdersTable
-        WEBHOOK_SECRET: !Ref WebhookSecret
         NODE_OPTIONS: --enable-source-maps
 
 Resources:
@@ -66,7 +65,12 @@ Resources:
     Properties:
       CodeUri: src/
       Handler: index.handler
-      Description: Store orders exactly once; list/read them and move status forward.
+      Description: Store orders exactly once, notify the kitchen, list/read orders and move status forward.
+      Environment:
+        Variables:
+          ORDERS_TABLE: !Ref OrdersTable
+          WEBHOOK_SECRET: !Ref WebhookSecret
+          KITCHEN_QUEUE_URL: !Ref KitchenQueue
       Events:
         CreateOrder:
           Type: HttpApi
@@ -96,13 +100,92 @@ Resources:
         # Least privilege, written out instead of a managed policy: write
         # a new item, read one item back (the duplicate check), Query one
         # shop's partition (the list) and conditionally UpdateItem (the
-        # status move) — on this one table only. No Scan, no Delete.
+        # status move, the notification mark) — on this one table only.
+        # No Scan, no Delete. Day 3 adds exactly one more permission:
+        # SendMessage on the kitchen queue only — not the DLQ (SQS moves
+        # poison messages there itself), not any other queue.
         - Statement:
             - Effect: Allow
               Action:
                 - dynamodb:PutItem
                 - dynamodb:GetItem
                 - dynamodb:Query
+                - dynamodb:UpdateItem
+              Resource: !GetAtt OrdersTable.Arn
+            - Effect: Allow
+              Action:
+                - sqs:SendMessage
+              Resource: !GetAtt KitchenQueue.Arn
+
+  # Day 3: one kitchen notification per new order. A standard queue,
+  # not FIFO: ordering does not matter for "a new order arrived", and
+  # duplicate delivery is absorbed by the consumer's idempotent mark,
+  # so FIFO's ordering/dedup machinery would buy nothing here.
+  KitchenQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      # 180s = 6x the consumer's 30s timeout, the usual Lambda/SQS
+      # guidance so a slow batch is not redelivered mid-flight.
+      VisibilityTimeout: 180
+      # 4 days: long enough to survive a weekend outage, short enough
+      # that a stale "new order" is not delivered next week.
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt KitchenDeadLetterQueue.Arn
+        # 3 receives, then the DLQ: a malformed message or a missing
+        # order will not fix itself on the fourth try, and the DLQ is
+        # where Day 4's alarm points a human.
+        maxReceiveCount: 3
+      Tags:
+        - Key: Project
+          Value: order-webhook-api
+
+  KitchenDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      # 14 days (the SQS maximum) to investigate and redrive by hand.
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: Project
+          Value: order-webhook-api
+
+  KitchenNotifyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: notifyIndex.handler
+      Description: Mark each order kitchen-notified from its SQS message; poison messages go to the DLQ.
+      # Longer than the 10s API default: a batch of 5 marks, each a
+      # read + conditional update, should never be cut off mid-batch.
+      Timeout: 30
+      Environment:
+        Variables:
+          # No WEBHOOK_SECRET and no queue URL: the consumer only
+          # needs the table. SAM adds the queue-poller permissions
+          # (ReceiveMessage/DeleteMessage/GetQueueAttributes on
+          # KitchenQueue) for the SQS event below.
+          ORDERS_TABLE: !Ref OrdersTable
+      Events:
+        KitchenNotification:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt KitchenQueue.Arn
+            BatchSize: 5
+            # Partial batch responses: only failed records retry
+            # (and eventually reach the DLQ); good records in the
+            # same batch are deleted, not redelivered.
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+      Policies:
+        # Read one order, conditionally mark it notified — this table
+        # only. No PutItem (the consumer never creates orders), no
+        # Query, no Scan, no Delete, no SendMessage.
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
                 - dynamodb:UpdateItem
               Resource: !GetAtt OrdersTable.Arn
 
@@ -143,3 +226,12 @@ Outputs:
   CreateOrderFunctionName:
     Description: Lambda function validating and storing orders.
     Value: !Ref CreateOrderFunction
+  KitchenQueueUrl:
+    Description: SQS queue carrying one kitchen notification per new order.
+    Value: !Ref KitchenQueue
+  KitchenDeadLetterQueueArn:
+    Description: DLQ for kitchen notifications that fail 3 receives; alarm target for Day 4.
+    Value: !GetAtt KitchenDeadLetterQueue.Arn
+  KitchenNotifyFunctionName:
+    Description: Lambda function marking orders kitchen-notified.
+    Value: !Ref KitchenNotifyFunction

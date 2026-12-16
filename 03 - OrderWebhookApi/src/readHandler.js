@@ -50,6 +50,11 @@ function publicOrder(item) {
     placedAt: item.placedAt,
     receivedAt: item.receivedAt,
     statusUpdatedAt: item.statusUpdatedAt || null,
+    // Day 3: pending -> enqueued -> notified, so the kitchen screen
+    // can tell "notification on its way" from "notification landed".
+    // Orders stored before Day 3 have no value; report pending.
+    notificationStatus: item.notificationStatus || 'pending',
+    kitchenNotifiedAt: item.kitchenNotifiedAt || null,
   };
 }
 
