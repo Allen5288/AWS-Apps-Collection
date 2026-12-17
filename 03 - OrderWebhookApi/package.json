@@ -1,5 +1,5 @@
 {
-  "description": "Order webhook API (API Gateway HTTP API + Lambda + DynamoDB + SQS, SAM). Day 3: idempotent intake, read side, forward-only status flow, kitchen notification queue with DLQ.",
+  "description": "Order webhook API (API Gateway HTTP API + Lambda + DynamoDB + SQS, SAM). Day 4: idempotent intake, read side, forward-only status flow, kitchen notification queue with DLQ, CloudWatch alarms/dashboard/runbook.",
   "engines": {
     "node": ">=18"
   },
@@ -7,7 +7,7 @@
   "name": "03-order-webhook-api",
   "private": true,
   "scripts": {
-    "test": "node --test tests/orders.test.js tests/handler.test.js tests/readHandler.test.js tests/notify.test.js tests/template.test.js"
+    "test": "node --test tests/orders.test.js tests/handler.test.js tests/readHandler.test.js tests/notify.test.js tests/template.test.js tests/operations.test.js"
   },
   "version": "1.0.0"
 }

@@ -4,9 +4,11 @@ Description: >-
   Order webhook API for a small cafe / retail shop. A POS or online store
   POSTs each order to API Gateway (HTTP API); a Lambda function validates it
   and stores it in DynamoDB exactly once, however many times the webhook is
-  retried. Day 3 of 5: intake + idempotency, read side, a forward-only
-  status flow (received -> preparing -> ready -> collected), and a
-  kitchen notification per new order via SQS with a dead-letter queue.
+  retried. Day 4 of 5: intake + idempotency, read side, a forward-only
+  status flow (received -> preparing -> ready -> collected), a
+  kitchen notification per new order via SQS with a dead-letter queue,
+  and operations: CloudWatch alarms, a dashboard, log metric filters
+  and an alarm notification topic.
 
 Parameters:
   WebhookSecret:
@@ -22,6 +24,18 @@ Parameters:
     Default: prod
     AllowedValues: [prod, dev]
     Description: API Gateway stage name.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional email address for alarm notifications (5xx, throttles,
+      DLQ depth, kitchen queue age). Leave empty to create the alarms
+      and dashboard without an email subscription; the topic ARN is in
+      the stack outputs so an address can be subscribed later. The
+      subscription must be confirmed from the email AWS sends.
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
 
 Globals:
   Function:
@@ -50,7 +64,7 @@ Resources:
         DestinationArn: !GetAtt ApiAccessLogGroup.Arn
         Format: >-
           {"requestId":"$context.requestId","route":"$context.routeKey",
-          "status":"$context.status","responseLength":"$context.responseLength",
+          "status":$context.status,"responseLength":"$context.responseLength",
           "integrationError":"$context.integrationErrorMessage"}
 
   ApiAccessLogGroup:
@@ -189,6 +203,394 @@ Resources:
                 - dynamodb:UpdateItem
               Resource: !GetAtt OrdersTable.Arn
 
+  # ------------------------------------------------------------------
+  # Day 4: operations. Alarms are tuned for one shop, not a platform:
+  # a handful of 5xx in five minutes is already a broken lunch rush,
+  # and a single message in the DLQ is an order the kitchen may never
+  # have heard about, so that alarm fires at 1. Every alarm treats
+  # missing data as not breaching — a closed shop produces no metrics,
+  # and "no orders at 3am" must not page anyone. All alarms publish to
+  # one SNS topic; the email subscription is optional (AlarmEmail).
+  # ------------------------------------------------------------------
+
+  AlarmNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Order webhook API alarms
+      Tags:
+        - Key: Project
+          Value: order-webhook-api
+
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmNotificationTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # Log metric filters over the API access logs (which carry no
+  # request body). The native API Gateway 5xx metric drives the 5xx
+  # alarm below; these filters count the statuses API Gateway does
+  # not break out — 401 (bad secret / probing), 409 (sender reusing
+  # order ids) and 429 (throttled sender) — plus a log-based 5xx
+  # count for the dashboard. Namespace is per-stack so a dev and a
+  # prod stack never mix their counts.
+  Api5xxLogFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiAccessLogGroup
+      FilterPattern: '{ $.status >= 500 }'
+      MetricTransformations:
+        - MetricName: Api5xxFromLogs
+          MetricNamespace: !Sub 'OrderWebhookApi/${AWS::StackName}'
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+
+  AuthFailureLogFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiAccessLogGroup
+      FilterPattern: '{ $.status = 401 }'
+      MetricTransformations:
+        - MetricName: AuthFailures
+          MetricNamespace: !Sub 'OrderWebhookApi/${AWS::StackName}'
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+
+  OrderConflictLogFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiAccessLogGroup
+      FilterPattern: '{ $.status = 409 }'
+      MetricTransformations:
+        - MetricName: OrderConflicts
+          MetricNamespace: !Sub 'OrderWebhookApi/${AWS::StackName}'
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+
+  ThrottledLogFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiAccessLogGroup
+      FilterPattern: '{ $.status = 429 }'
+      MetricTransformations:
+        - MetricName: ThrottledRequests
+          MetricNamespace: !Sub 'OrderWebhookApi/${AWS::StackName}'
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        API Gateway returned 3+ 5xx in 5 minutes. Orders may not be
+        storing or notifying. Runbook: check the dashboard, then the
+        API function logs for store/publish failures.
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref OrdersApi
+        - Name: Stage
+          Value: !Ref StageName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmNotificationTopic]
+      OKActions: [!Ref AlarmNotificationTopic]
+
+  ApiThrottledAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        10+ requests throttled (429) in 5 minutes. A sender is
+        retrying too hard or the 10 req/s limit no longer fits the
+        shop. Runbook: identify the sender in the access logs before
+        raising any limit.
+      Namespace: !Sub 'OrderWebhookApi/${AWS::StackName}'
+      MetricName: ThrottledRequests
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmNotificationTopic]
+      OKActions: [!Ref AlarmNotificationTopic]
+
+  AuthFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        10+ unauthorised (401) requests in 5 minutes. Either a sender
+        has the wrong secret after a rotation, or someone is probing
+        the endpoint. Runbook: check access-log routes/timing, then
+        confirm the secret each sender is configured with.
+      Namespace: !Sub 'OrderWebhookApi/${AWS::StackName}'
+      MetricName: AuthFailures
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmNotificationTopic]
+      OKActions: [!Ref AlarmNotificationTopic]
+
+  CreateOrderThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        The API Lambda was throttled (reserved concurrency 10 hit).
+        Senders see failures and retry; idempotency makes that safe,
+        but sustained throttling means the cap or a retry storm
+        needs attention. Runbook: check 429/5xx counts and sender
+        retry behaviour first.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref CreateOrderFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmNotificationTopic]
+      OKActions: [!Ref AlarmNotificationTopic]
+
+  KitchenNotifyThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        The kitchen-notification consumer Lambda was throttled.
+        Messages wait in the queue and are redelivered; check the
+        kitchen queue age alarm before raising concurrency.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref KitchenNotifyFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmNotificationTopic]
+      OKActions: [!Ref AlarmNotificationTopic]
+
+  KitchenNotifyErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        The kitchen-notification consumer errored 3+ times in
+        5 minutes (unhandled failures; per-record failures go to
+        the DLQ instead). Runbook: consumer logs first, then DLQ
+        depth.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref KitchenNotifyFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmNotificationTopic]
+      OKActions: [!Ref AlarmNotificationTopic]
+
+  KitchenQueueAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        The oldest kitchen notification has waited 5+ minutes. The
+        order is stored, but the kitchen screen may not show it as
+        notified. Runbook: consumer errors/throttles, then queue
+        depth; orders themselves are safe in DynamoDB.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt KitchenQueue.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 300
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmNotificationTopic]
+      OKActions: [!Ref AlarmNotificationTopic]
+
+  DlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        A kitchen notification reached the dead-letter queue after
+        3 receives. Do not delete it unread: inspect the message,
+        check whether that order is notified in DynamoDB, fix the
+        cause, then redrive. Runbook in the README.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt KitchenDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmNotificationTopic]
+      OKActions: [!Ref AlarmNotificationTopic]
+
+  OperationsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${AWS::StackName}-orders'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "text",
+              "x": 0, "y": 0, "width": 24, "height": 3,
+              "properties": {
+                "markdown": "# Order webhook API — operations\nOrders are safe in DynamoDB even when notifications lag. Start with the alarm that fired, then the matching widget below. Runbook: README, Operations section."
+              }
+            },
+            {
+              "type": "alarm",
+              "x": 0, "y": 3, "width": 24, "height": 4,
+              "properties": {
+                "title": "Alarms",
+                "alarms": [
+                  "${Api5xxAlarm.Arn}",
+                  "${DlqDepthAlarm.Arn}",
+                  "${KitchenQueueAgeAlarm.Arn}",
+                  "${ApiThrottledAlarm.Arn}",
+                  "${AuthFailureAlarm.Arn}",
+                  "${CreateOrderThrottleAlarm.Arn}",
+                  "${KitchenNotifyThrottleAlarm.Arn}",
+                  "${KitchenNotifyErrorsAlarm.Arn}"
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 7, "width": 12, "height": 6,
+              "properties": {
+                "title": "API requests / 4xx / 5xx",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "stat": "Sum",
+                "metrics": [
+                  ["AWS/ApiGateway", "Count", "ApiId", "${OrdersApi}", "Stage", "${StageName}", {"label": "Requests"}],
+                  [".", "4xx", ".", ".", ".", ".", {"label": "4xx"}],
+                  [".", "5xx", ".", ".", ".", ".", {"label": "5xx"}]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 7, "width": 12, "height": 6,
+              "properties": {
+                "title": "API latency (p95)",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "stat": "p95",
+                "metrics": [
+                  ["AWS/ApiGateway", "Latency", "ApiId", "${OrdersApi}", "Stage", "${StageName}", {"label": "Latency p95"}],
+                  [".", "IntegrationLatency", ".", ".", ".", ".", {"label": "Integration latency p95"}]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 13, "width": 12, "height": 6,
+              "properties": {
+                "title": "API Lambda invocations / errors / throttles",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "stat": "Sum",
+                "metrics": [
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${CreateOrderFunction}", {"label": "Invocations"}],
+                  [".", "Errors", ".", ".", {"label": "Errors"}],
+                  [".", "Throttles", ".", ".", {"label": "Throttles"}]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 13, "width": 12, "height": 6,
+              "properties": {
+                "title": "Kitchen consumer invocations / errors / throttles",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "stat": "Sum",
+                "metrics": [
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${KitchenNotifyFunction}", {"label": "Invocations"}],
+                  [".", "Errors", ".", ".", {"label": "Errors"}],
+                  [".", "Throttles", ".", ".", {"label": "Throttles"}]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 19, "width": 12, "height": 6,
+              "properties": {
+                "title": "Kitchen queue + DLQ depth",
+                "region": "${AWS::Region}",
+                "period": 60,
+                "stat": "Maximum",
+                "metrics": [
+                  ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${KitchenQueue.QueueName}", {"label": "Kitchen queue"}],
+                  [".", ".", ".", "${KitchenDeadLetterQueue.QueueName}", {"label": "Dead-letter queue"}]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 19, "width": 12, "height": 6,
+              "properties": {
+                "title": "Oldest kitchen message age (seconds)",
+                "region": "${AWS::Region}",
+                "period": 60,
+                "stat": "Maximum",
+                "metrics": [
+                  ["AWS/SQS", "ApproximateAgeOfOldestMessage", "QueueName", "${KitchenQueue.QueueName}", {"label": "Age of oldest message"}]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 25, "width": 24, "height": 6,
+              "properties": {
+                "title": "Access-log statuses (log metric filters)",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "stat": "Sum",
+                "metrics": [
+                  ["OrderWebhookApi/${AWS::StackName}", "Api5xxFromLogs", {"label": "5xx (logs)"}],
+                  [".", "AuthFailures", {"label": "401 auth failures"}],
+                  [".", "OrderConflicts", {"label": "409 order conflicts"}],
+                  [".", "ThrottledRequests", {"label": "429 throttled"}]
+                ]
+              }
+            }
+          ]
+        }
+
   OrdersTable:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -230,8 +632,17 @@ Outputs:
     Description: SQS queue carrying one kitchen notification per new order.
     Value: !Ref KitchenQueue
   KitchenDeadLetterQueueArn:
-    Description: DLQ for kitchen notifications that fail 3 receives; alarm target for Day 4.
+    Description: DLQ for kitchen notifications that fail 3 receives; DlqDepthAlarm fires at 1 message.
     Value: !GetAtt KitchenDeadLetterQueue.Arn
   KitchenNotifyFunctionName:
     Description: Lambda function marking orders kitchen-notified.
     Value: !Ref KitchenNotifyFunction
+  OperationsDashboardName:
+    Description: CloudWatch dashboard (API, Lambda, queues, log-filter counts, alarm status).
+    Value: !Ref OperationsDashboard
+  AlarmNotificationTopicArn:
+    Description: SNS topic every alarm publishes to; subscribe an email here if AlarmEmail was left empty.
+    Value: !Ref AlarmNotificationTopic
+  DlqDepthAlarmName:
+    Description: Alarm that fires when a kitchen notification reaches the DLQ.
+    Value: !Ref DlqDepthAlarm
