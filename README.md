@@ -108,7 +108,8 @@ A small cafe / retail shop takes orders from several systems, and each one retri
 - Read side + forward-only status flow (Day 2): list newest first with cursor pagination, get one, `received -> preparing -> ready -> collected` guarded by a conditional update
 - Kitchen notification (Day 3): intake publishes each new order once to a standard SQS queue; a consumer Lambda marks it notified idempotently, poison messages reach a dead-letter queue after 3 receives, and a failed publish is recovered by the sender's exact retry
 - Least-privilege function policies (table-scoped DynamoDB actions; `SendMessage` on the kitchen queue only), API throttling, capped Lambda concurrency, 14-day access logs with no request body
-- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (42 tests)
+- Operations (Day 4): eight CloudWatch alarms (API 5xx, 429s, 401s, Lambda throttles, consumer errors, kitchen queue age, DLQ depth at 1 message) to one SNS topic with optional email, a dashboard, log metric filters, a runbook, and sender retry/backoff rules
+- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (53 tests)
 
 **AWS Services Used**:
 
@@ -116,7 +117,7 @@ A small cafe / retail shop takes orders from several systems, and each one retri
 - AWS Lambda (Compute)
 - Amazon DynamoDB (Database)
 - Amazon SQS (Kitchen notification queue + dead-letter queue)
-- Amazon CloudWatch Logs (Access logs)
+- Amazon CloudWatch (Access logs, alarms, dashboard, log metric filters) + Amazon SNS (alarm notifications)
 
 [📖 View Project Details](./03%20-%20OrderWebhookApi/README.md)
 
