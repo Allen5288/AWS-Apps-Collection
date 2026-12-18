@@ -5,10 +5,7 @@ POS, a website, a delivery app — and each system retries its webhook when the
 network hiccups. Without care, one coffee order lands in the kitchen twice.
 This case builds the receiving end properly: API Gateway (HTTP API) in front
 of a Lambda function that validates each order and stores it in DynamoDB
-**exactly once**, however many times the same webhook is delivered. Day 4
-adds the operations layer: alarms, a dashboard and a runbook, so the
-shop finds out from a notification — not from a customer at the counter —
-when orders stop flowing.
+**exactly once**, however many times the same webhook is delivered. Day 4 added the operations layer: alarms, a dashboard and a runbook, so the shop finds out from a notification — not from a customer at the counter — when orders stop flowing. Day 5 closes the case with cost, 90-day retention and cleanup. **Case finished (5 of 5).**
 
 ## What this is for
 
@@ -16,8 +13,7 @@ A small business that needs one trustworthy list of orders without running a
 server. The demo shop is fictional (Wattle & Crumb, Newtown — the same bakery
 as the static-site case, now taking orders). Day 1 was intake: accept,
 validate, de-duplicate, store. Day 2 added the read side and the status
-flow. Day 3 notifies the kitchen through SQS. Day 4 is operations —
-alarms, dashboard, runbook, sender retry rules; cost/cleanup is Day 5.
+flow. Day 3 notifies the kitchen through SQS. Day 4 was operations — alarms, dashboard, runbook, sender retry rules. Day 5 is cost, retention, cleanup and the close-out.
 
 ## Architecture
 
@@ -43,6 +39,7 @@ DynamoDB (on-demand, PITR, encrypted)     v
                                               (14-day retention)
 
 CloudWatch (Day 4): 8 alarms (API 5xx, 429s, 401s, Lambda throttles,
+DynamoDB TTL (Day 5): orders expire 90 days after receipt
 consumer errors, kitchen queue age, DLQ depth) -> one SNS topic
 (optional email) + a dashboard + log metric filters on access logs
 ```
@@ -212,6 +209,10 @@ Retry rules:
 | `tests/notify.test.js` | 10 tests: enqueue-once, publish-failure recovery, consumer mark, duplicate delivery, poison/partial-batch handling. |
 | `tests/template.test.js` | 9 tests: template structure, least-privilege policies, queue/DLQ wiring, `bash -n` on `deploy.sh`. |
 | `tests/operations.test.js` | 11 tests: alarm set/thresholds/dimensions, log metric filters, conditional alarm email, dashboard JSON parses with all widgets, runbook/retry docs present. |
+| `src/retention.js` | 90-day TTL epoch for stored orders (Day 5) |
+| `src/costModel.js` | Tested cost model from stated list-price assumptions (Day 5) |
+| `cleanup.sh` | Stack cleanup, dry-run by default (Day 5) |
+| `tests/closeout.test.js` | 10 close-out tests: TTL epoch, template TTL + no Delete, cost math/fixed-line/scaling/validation, cleanup dry-run guard, README close-out (Day 5) |
 | `package.json` | `npm test` runs all suites with `node --test`; no dependencies. |
 
 ## Deploy
@@ -236,9 +237,7 @@ prints the stack outputs, including the `POST /orders` endpoint.
 there are no AWS credentials in the environment this was written in — so the
 template is verified by reading and by the tests below, not by a live
 `sam validate`/`sam deploy`, no alarm has ever fired, and there are no
-measured latency or cost numbers. Day 5 covers cost from published list
-prices and the cleanup path; until a real deploy happens, treat both as
-estimates.
+measured latency or cost numbers. Day 5's cost figures are estimates from published list prices (below), the TTL and cleanup paths are verified locally, and none of it has touched a real account.
 
 ## Operations (Day 4)
 
@@ -272,6 +271,114 @@ rising trend is visible without paging anyone. Thresholds are
 starting points for one cafe's volume, not universal truths — tune
 them after the first real weeks, and write down why.
 
+## Cost (Day 5)
+
+An estimate from published list prices, **not a measured bill** — this
+stack has not been deployed against a real account, so there is no
+invoice to quote. The arithmetic lives in `src/costModel.js` with
+every assumption stated and overridable, and the tests pin the maths
+so the table below cannot drift from the code.
+
+Assumptions (USD, ap-southeast-2 list-price style, rounded, excluding
+tax, currency conversion and free tiers — check the AWS pricing pages
+before quoting a customer): HTTP API $1.29 per million requests;
+Lambda $0.20 per million invocations + $0.0000133334 per GB-second
+(arm64); DynamoDB on-demand $1.25 per million writes, $0.25 per
+million reads, $0.25 per GB-month storage; SQS $0.40 per million
+requests; log ingestion $0.50 per GB; standard alarm $0.10/month;
+dashboard $3.00/month. Per order: 3 API requests, 4 Lambda
+invocations at 256 MB averaging 100 ms, 4 DynamoDB writes, 3 reads,
+a 2 KB item retained 3 months, 3 SQS requests, 2 KB of logs.
+
+| Orders/month | Variable | Fixed (8 alarms + dashboard) | Total/month |
+|---|---|---|---|
+| 1,000 | $0.02 | $3.80 | $3.82 |
+| 10,000 | $0.16 | $3.80 | $3.96 |
+| 50,000 | $0.78 | $3.80 | $4.58 |
+
+Variable cost is about **$0.016 per 1,000 orders** — a fraction of a
+cent per order — so at one cafe's volume the observability fixed line
+is the bill, not the orders. Two consequences. First, AWS free
+allowances (10 standard alarms, 3 dashboards, Lambda and CloudWatch
+Logs free tiers) may cover most or all of this in a small account;
+the table is a gross list-price ceiling, deliberately not net of free
+tiers because those depend on the rest of the account. Second, the
+cost lever that matters is not shaving Lambda milliseconds, it is
+deciding whether the dashboard earns its $3 — keep it while the shop
+is learning the system, drop it (alarms stay) if nobody opens it.
+Nothing here scales with idle time: a closed shop pays only the fixed
+line. Data transfer out is excluded (responses are small JSON; the
+first 100 GB/month across AWS is free) — revisit if order payloads
+grow.
+
+## Retention and cleanup (Day 5)
+
+Stored orders expire **90 days** after receipt. Each item carries
+`expiresAt` (epoch seconds, `src/retention.js`) and the table has
+DynamoDB TTL enabled on that attribute, so DynamoDB deletes expired
+orders itself — no sweep job to run and no function holds a Delete
+permission. The reasoning: this table is the kitchen's operational
+record, not the shop's accounting system (the POS/online store keeps
+the sale), 90 days covers disputes and a quarter's reconciliation, it
+is far beyond any sender retry window so expiry cannot turn a retry
+into a second order, and the optional customer name does not sit in
+the table forever. A shop that needs longer must raise
+`RETENTION_DAYS` before deploy and export what it has to keep.
+
+Honest limits: TTL deletion is best-effort — typically within 48
+hours of expiry, and an expired item may still be readable until
+deleted — and orders stored before Day 5 have no `expiresAt`, so they
+never expire until someone backfills the attribute or deletes them by
+hand. After an order expires, the same `orderId` would be accepted as
+new; that is safe only because senders stop retrying within the
+trading day.
+
+To remove the whole stack (table and every order in it, queues
+including the DLQ, API, functions, alarms, dashboard):
+
+```bash
+./cleanup.sh                    # dry run: prints the plan, deletes nothing
+./cleanup.sh --execute --yes    # deletes the stack and waits for completion
+```
+
+`STACK_NAME`/`AWS_REGION` default to the deploy values. Cleanup does
+not touch resources the stack does not own — the SAM deployment
+bucket/artifacts and the Lambda functions' own `/aws/lambda/*` log
+groups are printed as a manual checklist, not deleted. Export
+anything the shop must keep first; stack deletion has no undo, and
+point-in-time recovery goes with the table.
+
+## Deploy checklist
+
+First real deploy, in order (none of this has been run against a real
+account yet):
+
+1. Deploy a `dev` stage stack first (`STACK_NAME=order-webhook-dev
+   STAGE_NAME=dev`) with a fresh ≥16-character `WEBHOOK_SECRET` and
+   `ALARM_EMAIL` set; click the SNS subscription confirmation email —
+   alarms do not reach the inbox until then.
+2. Smoke-test intake: same order twice → `201` then
+   `200 duplicate: true`; same id, changed total → `409`; wrong secret
+   → `401`; invalid payload → `400`.
+3. Confirm the kitchen path: `notificationStatus` reaches `notified`;
+   a webhook retry sends no second notification; status moves
+   forward only (`received -> preparing -> ready -> collected`,
+   backwards is `409`).
+4. Break it on purpose: send a malformed message to the kitchen
+   queue, watch it reach the DLQ after 3 receives and
+   `DlqDepthAlarm` arrive by email, then redrive it per the runbook.
+   Ten wrong-secret requests should trip `AuthFailureAlarm`.
+5. Check a stored item carries `expiresAt` ≈ receipt + 90 days, and
+   the dashboard shows the test traffic.
+6. Point one sender at the endpoint with the retry rules above
+   (same `orderId` + payload, exponential backoff with jitter), watch
+   the dashboard for a trading day, then deploy `prod`.
+7. Set an AWS Budgets alert for the account — the cost model says
+   ~$4/month gross, so any surprise is worth an email.
+8. When the demo is done: `./cleanup.sh` (dry run), read the plan,
+   then `./cleanup.sh --execute --yes`, and clear the SAM bucket and
+   `/aws/lambda/*` log groups it lists.
+
 ## Testing
 
 ```bash
@@ -279,7 +386,7 @@ npm test
 # or: node --test tests/orders.test.js tests/handler.test.js tests/readHandler.test.js tests/notify.test.js tests/template.test.js tests/operations.test.js
 ```
 
-53 tests (8 orders + 7 handler + 8 read handler + 10 notify + 9 template +
+63 tests (8 orders + 7 handler + 8 read handler + 10 notify + 9 template +
 11 operations),
 Node built-in
 runner, no dependencies and no AWS SDK installed. The handler tests inject an
@@ -366,11 +473,7 @@ means, first check), and sender-facing retry/backoff rules. 11 new
 operations tests. Still not deployed against a real account, so no
 alarm has fired for real yet.
 
-Day 5: cost + cleanup + case close — cost at realistic shop volumes from
-published list prices (stated as estimates, not a measured bill), a cleanup
-script that removes the stack and table in the right order (dry-run by
-default), and a close-out of what is proven locally vs what still needs a
-real account.
+Day 5 (done 2026-12-19): cost + cleanup + case close — a tested cost model (about US$0.016 variable per 1,000 orders; the US$3.80/month dashboard+alarms fixed line dominates at cafe volume, before free allowances), 90-day DynamoDB TTL retention on stored orders, cleanup.sh (dry-run by default, --execute --yes to delete the stack), a deploy checklist, and the close-out below. Case finished. Still not deployed against a real account.
 
 ## 2026-12-16 — Day 2: read side + status flow (case 2 of 5)
 
@@ -461,6 +564,36 @@ reach the DLQ and fire `DlqDepthAlarm` to the inbox, then redrive it
 per the runbook; ten wrong-secret requests should trip
 `AuthFailureAlarm`. Thresholds are starting points to tune against
 real volume, not measured values.
+
+## 2026-12-19 — Day 5: cost, retention, cleanup (case 5 of 5, finished)
+
+The case closes with the unglamorous parts that decide whether a
+small shop can actually run this: what it costs, how long orders are
+kept, and how to remove it all. Cost is a tested model
+(`src/costModel.js`), not a vibe: about US$0.016 variable per 1,000
+orders under stated list-price assumptions, with the US$3.80/month
+dashboard-plus-alarms fixed line dominating at cafe volume — and free
+allowances possibly covering most of it, which the README states
+instead of netting off. Retention is DynamoDB TTL: each order carries
+`expiresAt` at receipt + 90 days (`src/retention.js`, wired through
+`toItem` and the template), so expired orders delete themselves with
+no sweep job and no Delete permission anywhere. `cleanup.sh` removes
+the stack dry-run by default (`--execute --yes` to actually delete,
+with the table/data-loss warning up front and the SAM bucket and
+Lambda log groups listed as manual leftovers, never auto-deleted).
+A deploy checklist sequences the first real deploy: dev stack, SNS
+confirmation, idempotency smoke tests, a deliberate DLQ/alarm drill,
+TTL spot-check, one sender, budget alert, cleanup.
+
+**Case finished (5 of 5).** Proven locally: idempotent intake,
+read/status flow, enqueue-once kitchen notification with DLQ,
+alarm/dashboard/runbook wiring, retention and cost arithmetic —
+63 tests, no dependencies. Not proven, because there are no AWS
+credentials in this environment: a live `sam validate`/`sam deploy`,
+real conditional-write/SQS/TTL behaviour in AWS, an alarm actually
+firing to an inbox, and any measured latency or bill. The deploy
+checklist is written so the first real account run verifies exactly
+those, in order, before a sender depends on it.
 
 ## Contributing
 

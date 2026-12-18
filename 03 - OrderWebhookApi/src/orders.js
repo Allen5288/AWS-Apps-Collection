@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { expiresAtEpochSeconds } = require('./retention');
 
 const MAX_ITEMS = 50;
 const MAX_QUANTITY = 999;
@@ -145,6 +146,10 @@ function toItem(order, receivedAtIso) {
     customerName: order.customerName,
     placedAt: order.placedAt,
     receivedAt: receivedAtIso,
+    // Day 5 retention: epoch seconds for DynamoDB TTL (90 days,
+    // src/retention.js). Storage internal — never returned by the
+    // read routes, which build their response field by field.
+    expiresAt: expiresAtEpochSeconds(receivedAtIso),
     // Day 3 kitchen notification lifecycle: pending (stored, not yet
     // queued) -> enqueued (SQS accepted it) -> notified (consumer
     // marked it). The pending state is what lets a sender retry
