@@ -4,7 +4,7 @@ Description: >-
   Order webhook API for a small cafe / retail shop. A POS or online store
   POSTs each order to API Gateway (HTTP API); a Lambda function validates it
   and stores it in DynamoDB exactly once, however many times the webhook is
-  retried. Day 4 of 5: intake + idempotency, read side, a forward-only
+  retried. Day 5 of 5 (case finished): intake + idempotency, read side, a forward-only
   status flow (received -> preparing -> ready -> collected), a
   kitchen notification per new order via SQS with a dead-letter queue,
   and operations: CloudWatch alarms, a dashboard, log metric filters
@@ -614,6 +614,15 @@ Resources:
         PointInTimeRecoveryEnabled: true
       SSESpecification:
         SSEEnabled: true
+      # Day 5 retention: items carry expiresAt (epoch seconds,
+      # receivedAt + 90 days, src/retention.js) and DynamoDB deletes
+      # them itself — no sweep job, and no function gets a Delete
+      # permission. Deletion is best-effort (typically within 48h of
+      # expiry); orders stored before Day 5 have no expiresAt and do
+      # not expire until backfilled.
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
       Tags:
         - Key: Project
           Value: order-webhook-api
