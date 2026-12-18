@@ -109,7 +109,8 @@ A small cafe / retail shop takes orders from several systems, and each one retri
 - Kitchen notification (Day 3): intake publishes each new order once to a standard SQS queue; a consumer Lambda marks it notified idempotently, poison messages reach a dead-letter queue after 3 receives, and a failed publish is recovered by the sender's exact retry
 - Least-privilege function policies (table-scoped DynamoDB actions; `SendMessage` on the kitchen queue only), API throttling, capped Lambda concurrency, 14-day access logs with no request body
 - Operations (Day 4): eight CloudWatch alarms (API 5xx, 429s, 401s, Lambda throttles, consumer errors, kitchen queue age, DLQ depth at 1 message) to one SNS topic with optional email, a dashboard, log metric filters, a runbook, and sender retry/backoff rules
-- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (53 tests)
+- Cost + retention + cleanup (Day 5, case finished): tested cost model (~US$0.016 variable per 1,000 orders; US$3.80/month dashboard+alarms fixed line dominates, before free allowances), 90-day DynamoDB TTL retention on stored orders, dry-run-by-default cleanup.sh, and a first-deploy checklist
+- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (63 tests)
 
 **AWS Services Used**:
 
