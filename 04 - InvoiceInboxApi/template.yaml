@@ -1,0 +1,131 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Invoice Inbox API (Day 1 of 5): a bookkeeping firm receives supplier
+  invoices. POST /upload-slots validates invoice metadata, records the
+  invoice in DynamoDB with a duplicate guard, and returns a short-lived
+  presigned PUT so the file goes straight to a private S3 bucket.
+
+Parameters:
+  InboxSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: >
+      Shared secret callers send as the x-inbox-secret header (HTTP APIs do
+      not support API keys). Passed at deploy time, never committed.
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 10
+
+Resources:
+  InvoiceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      # Supplier invoices are financial documents: nothing public, ever.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+
+  InvoicesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  InvoiceApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      # One firm, human-scale traffic: throttle hard so a leaked secret or a
+      # runaway client cannot turn into a bill.
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 10
+        ThrottlingBurstLimit: 20
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        # No request body in logs: invoice metadata does not belong there.
+        Format: '{"requestId":"$context.requestId","status":"$context.status","routeKey":"$context.routeKey","responseLength":"$context.responseLength"}'
+
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+
+  InvoiceInboxFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-invoice-inbox'
+      CodeUri: src/
+      Handler: index.handler
+      ReservedConcurrentExecutions: 10
+      Environment:
+        Variables:
+          INVOICES_TABLE: !Ref InvoicesTable
+          INVOICE_BUCKET: !Ref InvoiceBucket
+          INBOX_SECRET: !Ref InboxSecret
+      Policies:
+        # Least privilege, written out: transact-write the invoice + its
+        # duplicate guard, read the guard back on a conflict, and presign
+        # PUTs under the firms/ prefix only. No Scan, no Delete, no GetObject
+        # (reading invoices back is a later day, with its own review).
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:TransactWriteItems
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+              Resource: !GetAtt InvoicesTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub '${InvoiceBucket.Arn}/firms/*'
+      Events:
+        CreateUploadSlot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref InvoiceApi
+            Path: /upload-slots
+            Method: POST
+
+  InvoiceInboxLogGroup:
+    Type: AWS::Logs::LogGroup
+    DependsOn: InvoiceInboxFunction
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-invoice-inbox'
+      RetentionInDays: 14
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the invoice inbox HTTP API
+    Value: !Sub 'https://${InvoiceApi}.execute-api.${AWS::Region}.amazonaws.com'
+  InvoiceBucketName:
+    Description: Private bucket holding uploaded invoice files
+    Value: !Ref InvoiceBucket
+  InvoicesTableName:
+    Description: DynamoDB table holding invoice records and duplicate guards
+    Value: !Ref InvoicesTable
