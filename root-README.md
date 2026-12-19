@@ -1,0 +1,226 @@
+# AWS Deployment Project Collections
+
+> **Live Interactive Showcase:** [allen5288.github.io/AWS-Apps-Collection](https://allen5288.github.io/AWS-Apps-Collection/) · **Main Portfolio:** [allen5288.github.io](https://allen5288.github.io/)
+
+A comprehensive collection of AWS serverless applications and deployment examples, showcasing various AWS services, architectures, and deployment patterns.
+
+## 🎯 Overview
+
+This repository contains multiple AWS-based projects demonstrating different serverless architectures, services, and deployment strategies. Each project is designed to showcase specific AWS capabilities and can serve as learning examples or starter templates for your own AWS deployments.
+
+## 📂 Projects
+
+### 00 - Async User Register API
+
+**Technology Stack**: TypeScript, Serverless Framework, AWS Lambda, DynamoDB, SNS, SQS, WebSocket  
+**Architecture**: Event-driven serverless application with asynchronous processing
+
+A sophisticated serverless API demonstrating asynchronous user registration and real-time messaging capabilities.
+
+**Key Features**:
+
+- Asynchronous user registration with SNS
+- Real-time message boards with WebSocket support
+- Event-driven architecture using SQS and SNS
+- DynamoDB for data persistence
+- RESTful API with proper HTTP status codes
+
+**AWS Services Used**:
+
+- AWS Lambda (Compute)
+- Amazon DynamoDB (Database)
+- Amazon SNS (Simple Notification Service)
+- Amazon SQS (Simple Queue Service)
+- API Gateway (HTTP API & WebSocket)
+
+[📖 View Project Details](./00%20-%20AsyncUserRegisterApi/README.md)
+
+---
+
+### 01 - Social Post App Sample Structure - S3Lambda
+
+**Technology Stack**: Node.js, Express.js, MongoDB, Serverless Framework  
+**Architecture**: Traditional web application with serverless deployment capabilities
+
+A full-featured social media application built with modern web technologies and prepared for serverless deployment.
+
+**Key Features**:
+
+- User authentication with JWT
+- Complete CRUD operations for posts
+- Security middleware (Helmet, CORS, Rate Limiting)
+- Comprehensive logging and monitoring
+- Input validation and error handling
+- Test suite with Jest
+
+**AWS Services Used**:
+
+- AWS Lambda (Compute)
+- Amazon S3 (Storage)
+- API Gateway (HTTP API)
+
+[📖 View Project Details](./01%20-%20SocialPostAppSampleStructure%20-%20S3Lambda/README.md)
+
+---
+
+### 02 - Static Site on S3 + CloudFront
+
+**Technology Stack**: CloudFormation, Amazon S3, Amazon CloudFront, Amazon Route 53, AWS Certificate Manager, AWS WAF, AWS CLI
+**Architecture**: Static website hosted on a private S3 bucket, served worldwide through CloudFront with Origin Access Control (OAC), on a custom domain with an ACM certificate
+
+A small-business website (demo bakery) hosted as static files: no servers, no database, and a bill that stays inside the free tier at small scale.
+
+**Key Features**:
+
+- Private S3 bucket (Block Public Access on, versioning on) — nothing is public except through CloudFront
+- CloudFront distribution with OAC (SigV4) — the bucket only answers CloudFront
+- HTTPS redirect, compression, SPA-style 404 → index.html fallback
+- Custom domain: ACM certificate in us-east-1 (as CloudFront requires) + Route 53 alias record — $0.50/month for the hosted zone, certificate free
+- Deploy script: validate template, deploy stack, sync site, invalidate only changed paths
+- Cache tuning (Day 3): per-type cache headers (1-day pages, 1-year immutable hashed assets), `assets/*` 1-year TTLs, `--full-invalidate` / `--no-invalidate` flags
+- WAF + access logging (Day 4): optional WAF web ACL (rate limit + managed rules, us-east-1) and CloudFront/S3 access logs to a separate log bucket with 90-day expiry
+- Cost + cleanup (Day 5, case finished): cost at five traffic levels ($0.50/month with a domain until free allowances are passed) and `cleanup.sh` removing all three stacks and both buckets in detach-first order (dry-run by default)
+
+**AWS Services Used**:
+
+- Amazon S3 (Storage)
+- Amazon CloudFront (CDN)
+- Amazon Route 53 (DNS)
+- AWS Certificate Manager (TLS certificates)
+
+[📖 View Project Details](./02%20-%20StaticSite-CloudFront/README.md)
+
+---
+
+
+### 03 - Order Webhook API
+
+**Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon DynamoDB, Amazon SQS
+**Architecture**: A POS or online store POSTs each order to a webhook endpoint; Lambda validates it and stores it in DynamoDB exactly once, however many times the webhook is retried
+
+A small cafe / retail shop takes orders from several systems, and each one retries its webhook when the network hiccups. This case builds the receiving end so one order can never land twice — and a sender reusing an order id for a different order gets a `409`, not a silent overwrite.
+
+**Key Features**:
+
+- Idempotent intake (Day 1): conditional DynamoDB write on `SHOP#<shopId>` / `ORDER#<orderId>` — first delivery `201`, exact retry `200 duplicate: true`, same id with different contents `409`
+- Money in integer cents, line items must sum to the total; unknown fields dropped, minimal personal data stored
+- Shared-secret header auth (HTTP APIs do not support API keys), constant-time compare, secret as a `NoEcho` parameter — never committed
+- Read side + forward-only status flow (Day 2): list newest first with cursor pagination, get one, `received -> preparing -> ready -> collected` guarded by a conditional update
+- Kitchen notification (Day 3): intake publishes each new order once to a standard SQS queue; a consumer Lambda marks it notified idempotently, poison messages reach a dead-letter queue after 3 receives, and a failed publish is recovered by the sender's exact retry
+- Least-privilege function policies (table-scoped DynamoDB actions; `SendMessage` on the kitchen queue only), API throttling, capped Lambda concurrency, 14-day access logs with no request body
+- Operations (Day 4): eight CloudWatch alarms (API 5xx, 429s, 401s, Lambda throttles, consumer errors, kitchen queue age, DLQ depth at 1 message) to one SNS topic with optional email, a dashboard, log metric filters, a runbook, and sender retry/backoff rules
+- Cost + retention + cleanup (Day 5, case finished): tested cost model (~US$0.016 variable per 1,000 orders; US$3.80/month dashboard+alarms fixed line dominates, before free allowances), 90-day DynamoDB TTL retention on stored orders, dry-run-by-default cleanup.sh, and a first-deploy checklist
+- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (63 tests)
+
+**AWS Services Used**:
+
+- API Gateway (HTTP API)
+- AWS Lambda (Compute)
+- Amazon DynamoDB (Database)
+- Amazon SQS (Kitchen notification queue + dead-letter queue)
+- Amazon CloudWatch (Access logs, alarms, dashboard, log metric filters) + Amazon SNS (alarm notifications)
+
+[📖 View Project Details](./03%20-%20OrderWebhookApi/README.md)
+
+---
+
+
+### 04 - Invoice Inbox API
+
+**Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon S3, Amazon DynamoDB
+**Architecture**: A bookkeeping firm receives supplier invoices; the API validates the metadata, records each invoice exactly once in DynamoDB, and returns a short-lived presigned PUT so the file goes straight to a private S3 bucket
+
+The same supplier invoice arriving by email and through a portal is how small businesses pay twice. This case builds the receiving end so that cannot happen quietly — and catches a mistyped ABN at intake instead of at BAS time. **Day 1 of 5, not deployed.**
+
+**Key Features**:
+
+- Upload slots (Day 1): `POST /upload-slots` validates invoice metadata (ABN checksum, integer cents, GST within total, real dates, PDF/PNG/JPEG with matching content type, 10 MB cap), records the invoice as `received`, and returns a 15-minute presigned PUT for one firm-scoped S3 key
+- Duplicate detection (Day 1): fingerprint of supplier + invoice number + amount + currency, normalised for formatting; record and duplicate guard written in one conditional DynamoDB transaction — a duplicate is a `409` naming the existing invoice
+- Status model: `received -> processing -> approved / rejected`, forward-only, terminal states stay terminal
+- Private, versioned, encrypted S3 bucket (Block Public Access on); least-privilege function policy (own table, `firms/*` PUTs only); shared-secret header auth as a `NoEcho` parameter; API throttling; 14-day access logs with no request body
+- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (24 tests)
+- Planned: Day 2 read side + status moves, Day 3 landed-file verification, Day 4 operations, Day 5 cost + retention + cleanup
+
+**AWS Services Used**:
+
+- API Gateway (HTTP API)
+- AWS Lambda (Compute)
+- Amazon S3 (Private invoice file storage, presigned uploads)
+- Amazon DynamoDB (Invoice records + duplicate guards)
+
+[📖 View Project Details](./04%20-%20InvoiceInboxApi/README.md)
+
+---
+
+## 🚀 Getting Started
+
+Each project contains its own detailed README with specific setup instructions. Generally, you'll need:
+
+### Prerequisites
+
+- AWS Account with appropriate permissions
+- AWS CLI installed and configured
+- Node.js (version specified in each project)
+- Serverless Framework (`npm install -g serverless`)
+
+### General Setup Steps
+
+1. Navigate to the desired project directory
+2. Install dependencies: `npm install`
+3. Configure AWS credentials: `aws configure`
+4. Deploy: `npm run deploy` or `serverless deploy`
+
+## 🛠️ AWS Services Covered
+
+This collection demonstrates the following AWS services:
+
+| Service | Purpose | Projects |
+|---------|---------|----------|
+| AWS Lambda | Serverless compute | All projects |
+| Amazon DynamoDB | NoSQL database | 00 - Async User Register API, 03 - Order Webhook API, 04 - Invoice Inbox API |
+| Amazon SNS | Pub/Sub messaging | 00 - Async User Register API |
+| Amazon SQS | Message queuing | 00 - Async User Register API, 03 - Order Webhook API |
+| API Gateway | HTTP/WebSocket APIs | All projects |
+| Amazon S3 | Object storage | 01 - Social Post App, 04 - Invoice Inbox API |
+
+## 🎓 Learning Outcomes
+
+By exploring these projects, you'll learn about:
+
+- **Serverless Architecture Patterns**: Event-driven design, microservices
+- **AWS Service Integration**: How different AWS services work together
+- **Deployment Automation**: Using Serverless Framework for infrastructure as code
+- **API Design**: RESTful APIs and WebSocket implementations
+- **Security Best Practices**: Authentication, validation, and security headers
+- **Monitoring & Logging**: CloudWatch integration and application logging
+- **Testing Strategies**: Unit and integration testing for serverless applications
+
+## 📈 Future Projects
+
+This collection will continue to grow with additional AWS deployment examples, including:
+
+- Container-based deployments (ECS, Fargate)
+- Machine Learning applications (SageMaker)
+- Data processing pipelines (Kinesis, EMR)
+- CDN and static hosting (CloudFront, S3)
+- Advanced security implementations (Cognito, IAM)
+- Multi-region deployments
+- CI/CD pipelines (CodePipeline, CodeBuild)
+
+## 🤝 Contributing
+
+Feel free to contribute additional AWS deployment examples or improvements to existing projects. Each project should include:
+
+- Clear documentation
+- Deployment instructions
+- Test examples
+- Cost estimation
+- Security considerations
+
+## 📄 License
+
+This project collection is provided for educational and demonstration purposes.
+
+---
+
+**Note**: Remember to clean up AWS resources after testing to avoid unnecessary charges. Each project includes cleanup instructions in its respective README.
