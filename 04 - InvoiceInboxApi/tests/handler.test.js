@@ -43,7 +43,11 @@ function makeHandler(overrides = {}) {
 }
 
 function event(body, headers = { 'x-inbox-secret': SECRET }) {
-  return { headers, body: typeof body === 'string' ? body : JSON.stringify(body) };
+  return {
+    headers,
+    requestContext: { http: { method: 'POST', path: '/upload-slots' } },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  };
 }
 
 test('creates a received invoice and a presigned-style upload slot', async () => {

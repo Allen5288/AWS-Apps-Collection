@@ -1,10 +1,13 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Invoice Inbox API (Day 1 of 5): a bookkeeping firm receives supplier
+  Invoice Inbox API (Day 2 of 5): a bookkeeping firm receives supplier
   invoices. POST /upload-slots validates invoice metadata, records the
   invoice in DynamoDB with a duplicate guard, and returns a short-lived
   presigned PUT so the file goes straight to a private S3 bucket.
+  GET /invoices and GET /invoices/{invoiceId} are the read side;
+  POST /invoices/{invoiceId}/status moves an invoice through the guarded
+  received -> processing -> approved / rejected flow.
 
 Parameters:
   InboxSecret:
@@ -90,15 +93,19 @@ Resources:
           INBOX_SECRET: !Ref InboxSecret
       Policies:
         # Least privilege, written out: transact-write the invoice + its
-        # duplicate guard, read the guard back on a conflict, and presign
-        # PUTs under the firms/ prefix only. No Scan, no Delete, no GetObject
-        # (reading invoices back is a later day, with its own review).
+        # duplicate guard, read records back inside the firm's partition
+        # (GetItem/Query), conditionally update status, and presign PUTs
+        # under the firms/ prefix only. Still no Scan, no Delete, and no
+        # GetObject — downloading invoice files is a later day, with its
+        # own review.
         - Statement:
             - Effect: Allow
               Action:
                 - dynamodb:TransactWriteItems
                 - dynamodb:PutItem
                 - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:UpdateItem
               Resource: !GetAtt InvoicesTable.Arn
             - Effect: Allow
               Action:
@@ -110,6 +117,24 @@ Resources:
           Properties:
             ApiId: !Ref InvoiceApi
             Path: /upload-slots
+            Method: POST
+        ListInvoices:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref InvoiceApi
+            Path: /invoices
+            Method: GET
+        GetInvoice:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref InvoiceApi
+            Path: /invoices/{invoiceId}
+            Method: GET
+        TransitionInvoice:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref InvoiceApi
+            Path: /invoices/{invoiceId}/status
             Method: POST
 
   InvoiceInboxLogGroup:

@@ -130,16 +130,17 @@ A small cafe / retail shop takes orders from several systems, and each one retri
 **Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon S3, Amazon DynamoDB
 **Architecture**: A bookkeeping firm receives supplier invoices; the API validates the metadata, records each invoice exactly once in DynamoDB, and returns a short-lived presigned PUT so the file goes straight to a private S3 bucket
 
-The same supplier invoice arriving by email and through a portal is how small businesses pay twice. This case builds the receiving end so that cannot happen quietly — and catches a mistyped ABN at intake instead of at BAS time. **Day 1 of 5, not deployed.**
+The same supplier invoice arriving by email and through a portal is how small businesses pay twice. This case builds the receiving end so that cannot happen quietly — and catches a mistyped ABN at intake instead of at BAS time. **Day 2 of 5, not deployed.**
 
 **Key Features**:
 
 - Upload slots (Day 1): `POST /upload-slots` validates invoice metadata (ABN checksum, integer cents, GST within total, real dates, PDF/PNG/JPEG with matching content type, 10 MB cap), records the invoice as `received`, and returns a 15-minute presigned PUT for one firm-scoped S3 key
 - Duplicate detection (Day 1): fingerprint of supplier + invoice number + amount + currency, normalised for formatting; record and duplicate guard written in one conditional DynamoDB transaction — a duplicate is a `409` naming the existing invoice
-- Status model: `received -> processing -> approved / rejected`, forward-only, terminal states stay terminal
+- Read side (Day 2): `GET /invoices` (firm-scoped, status filter, opaque cursor pagination — filtered pages can be short, follow `nextCursor`) and `GET /invoices/{invoiceId}`; another firm's id answers the same `404` as an unknown id
+- Status moves (Day 2): `POST /invoices/{invoiceId}/status`, forward-only `received -> processing -> approved / rejected`, enforced by a conditional DynamoDB update so racing reviewers cannot both win (`409` with current status + allowed moves); rejection requires a reason; append-only `statusHistory`
 - Private, versioned, encrypted S3 bucket (Block Public Access on); least-privilege function policy (own table, `firms/*` PUTs only); shared-secret header auth as a `NoEcho` parameter; API throttling; 14-day access logs with no request body
-- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (24 tests)
-- Planned: Day 2 read side + status moves, Day 3 landed-file verification, Day 4 operations, Day 5 cost + retention + cleanup
+- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (38 tests)
+- Planned: Day 3 landed-file verification, Day 4 operations, Day 5 cost + retention + cleanup
 
 **AWS Services Used**:
 

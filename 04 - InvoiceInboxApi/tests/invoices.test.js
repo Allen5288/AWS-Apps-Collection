@@ -154,3 +154,79 @@ test('a new record starts as received with its fingerprint and key', () => {
   assert.equal(record.duplicateFingerprint, duplicateFingerprint(invoice));
   assert.match(record.objectKey, /^firms\/harbour-books\//);
 });
+
+// --- Day 2: list query, cursor, transition request ------------------------
+
+const {
+  allowedFrom,
+  applyTransition,
+  decodeCursor,
+  encodeCursor,
+  normaliseListQuery,
+  normaliseTransitionRequest,
+} = require('../src/invoices');
+
+test('list query defaults and bounds', () => {
+  assert.deepEqual(normaliseListQuery({ firmId: 'harbour-books' }), {
+    firmId: 'harbour-books',
+    status: null,
+    limit: 25,
+    after: null,
+  });
+  assert.equal(normaliseListQuery({ firmId: 'f', status: 'received', limit: '100' }).limit, 100);
+  assert.throws(() => normaliseListQuery({}), /firmId/);
+  assert.throws(() => normaliseListQuery({ firmId: 'f', status: 'paid' }), /status/);
+  assert.throws(() => normaliseListQuery({ firmId: 'f', limit: '1.5' }), /limit/);
+});
+
+test('cursor round-trips and rejects tampered values', () => {
+  assert.equal(decodeCursor(encodeCursor('inv-042')), 'inv-042');
+  assert.equal(decodeCursor(undefined), null);
+  assert.throws(() => decodeCursor('%%'), /cursor/);
+  const wrongVersion = Buffer.from(JSON.stringify({ v: 2, after: 'inv-1' })).toString('base64url');
+  assert.throws(() => decodeCursor(wrongVersion), /cursor/);
+});
+
+test('transition request: rejection needs a reason, actor/reason are trimmed', () => {
+  assert.throws(
+    () => normaliseTransitionRequest({ firmId: 'f', to: 'rejected' }),
+    /reason is required/
+  );
+  assert.deepEqual(
+    normaliseTransitionRequest({
+      firmId: 'f',
+      to: 'rejected',
+      reason: '  duplicate of INV-9  ',
+      actor: ' sam ',
+    }),
+    { firmId: 'f', to: 'rejected', reason: 'duplicate of INV-9', actor: 'sam' }
+  );
+  assert.throws(() => normaliseTransitionRequest({ firmId: 'f', to: 'paid' }), /to must be/);
+});
+
+test('allowedFrom mirrors the transition table; applyTransition appends history', () => {
+  assert.deepEqual(allowedFrom('processing'), ['received']);
+  assert.deepEqual(allowedFrom('approved'), ['processing']);
+  assert.deepEqual(allowedFrom('rejected'), ['received', 'processing']);
+  assert.deepEqual(allowedFrom('received'), []);
+
+  const record = toRecord(normaliseUploadRequest(validRequest()), {
+    invoiceId: 'inv-abc',
+    receivedAt: '2026-12-20T00:00:00.000Z',
+  });
+  const moved = applyTransition(record, {
+    to: 'processing',
+    at: '2026-12-21T00:00:00.000Z',
+    actor: 'sam',
+    reason: null,
+  });
+  assert.equal(moved.status, 'processing');
+  assert.equal(moved.updatedAt, '2026-12-21T00:00:00.000Z');
+  assert.deepEqual(
+    moved.statusHistory.map((entry) => entry.to),
+    ['received', 'processing']
+  );
+  // The original record is untouched: transitions build a new record.
+  assert.equal(record.status, 'received');
+  assert.equal(record.statusHistory.length, 1);
+});

@@ -38,7 +38,17 @@ test('the API is throttled and access logs carry no request body', () => {
   assert.match(template, /RetentionInDays: 14/);
 });
 
-test('only the upload-slot route exists on Day 1', () => {
+test('Day 2 routes exist alongside the upload-slot route', () => {
   assert.match(template, /Path: \/upload-slots/);
-  assert.match(template, /Method: POST/);
+  assert.match(template, /Path: \/invoices\s*\n\s*Method: GET/);
+  assert.match(template, /Path: \/invoices\/\{invoiceId\}\s*\n\s*Method: GET/);
+  assert.match(template, /Path: \/invoices\/\{invoiceId\}\/status\s*\n\s*Method: POST/);
+});
+
+test('Day 2 read/status access stays scoped: Query + UpdateItem, no Scan/Delete/GetObject', () => {
+  assert.match(template, /dynamodb:Query/);
+  assert.match(template, /dynamodb:UpdateItem/);
+  assert.doesNotMatch(template, /dynamodb:Scan/);
+  assert.doesNotMatch(template, /dynamodb:DeleteItem/);
+  assert.doesNotMatch(template, /s3:GetObject/);
 });
