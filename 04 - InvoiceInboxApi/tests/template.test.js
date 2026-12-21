@@ -45,10 +45,21 @@ test('Day 2 routes exist alongside the upload-slot route', () => {
   assert.match(template, /Path: \/invoices\/\{invoiceId\}\/status\s*\n\s*Method: POST/);
 });
 
-test('Day 2 read/status access stays scoped: Query + UpdateItem, no Scan/Delete/GetObject', () => {
+test('read/status access stays scoped: Query + UpdateItem, no Scan/Delete', () => {
   assert.match(template, /dynamodb:Query/);
   assert.match(template, /dynamodb:UpdateItem/);
   assert.doesNotMatch(template, /dynamodb:Scan/);
   assert.doesNotMatch(template, /dynamodb:DeleteItem/);
-  assert.doesNotMatch(template, /s3:GetObject/);
+});
+
+test('Day 3 processor: S3 ObjectCreated under firms/, head-only access', () => {
+  assert.match(template, /InvoiceFileProcessorFunction:/);
+  assert.match(template, /Handler: index\.processor/);
+  assert.match(template, /Type: S3\s*\n\s*Properties:\s*\n\s*Bucket: !Ref InvoiceBucket/);
+  assert.match(template, /Events: s3:ObjectCreated:\*/);
+  assert.match(template, /Name: prefix\s*\n\s*Value: firms\//);
+  // HeadObject needs s3:GetObject, granted once and scoped to firms/*.
+  assert.equal(template.match(/- s3:GetObject/g).length, 1);
+  assert.doesNotMatch(template, /s3:ListBucket/);
+  assert.doesNotMatch(template, /s3:DeleteObject/);
 });
