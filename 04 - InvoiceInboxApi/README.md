@@ -6,7 +6,8 @@ twice is the expensive mistake, and chasing a mistyped ABN at BAS time is
 the annoying one. This case builds the receiving end properly: an API that
 validates the invoice metadata up front, records the invoice exactly once,
 and hands back a short-lived upload slot so the file itself goes straight
-to a private S3 bucket. **Day 2 of 5 — intake, read side and status moves. Not deployed.**
+to a private S3 bucket. **Day 3 of 5 — intake, read side, status moves and landed-file
+verification. Not deployed.**
 
 ## What this is for
 
@@ -16,11 +17,15 @@ without invoice files ever sitting in a public bucket or an email thread.
 
 - **Day 1:** upload slots + metadata validation + duplicate detection +
   the status model.
-- **Day 2 (this commit):** read side (list/get with status filter and
-  cursor pagination) and guarded status moves with append-only history.
-- **Planned:** Day 3 landed-file verification (size/type/checksum) and
-  processing; Day 4 operations (alarms, dashboard, runbook); Day 5 cost,
-  retention and cleanup.
+- **Day 2:** read side (list/get with status filter and cursor
+  pagination) and guarded status moves with append-only history.
+- **Day 3 (this commit):** landed-file verification — an S3
+  `ObjectCreated` notification invokes a processor Lambda that checks
+  the file that actually landed (size, content type, SHA-256 when
+  declared) against the upload slot before the invoice may move to
+  `processing`.
+- **Planned:** Day 4 operations (alarms, dashboard, runbook); Day 5
+  cost, retention and cleanup.
 
 ## Architecture
 
@@ -41,10 +46,12 @@ DynamoDB (on-demand, PITR, encrypted)     v
   pk = FIRM#<firmId>                      S3 (private, versioned, encrypted)
   sk = INVOICE#<invoiceId>                  firms/<firmId>/invoices/<yyyy>/<mm>/
   sk = DUP#<fingerprint>                      <invoiceId>/<file name>
-      |
-      |  caller PUTs the file bytes directly to S3 with the presigned URL
-      v
-  invoice status: received -> processing -> approved / rejected
+      ^                                     |
+      |  caller PUTs the file bytes         |  ObjectCreated under firms/
+      |  directly to S3 (presigned URL)     v
+      |                               Processor Lambda (Day 3)
+      +---- conditional update: HeadObject, verify size/type/SHA-256
+            received -> processing (match) or -> rejected (mismatch)
 ```
 
 - **Duplicate detection is the core design point.** The fingerprint is
@@ -66,7 +73,10 @@ DynamoDB (on-demand, PITR, encrypted)     v
   PUT for one exact, firm-scoped key, valid 15 minutes. Honest limit: a
   presigned PUT does not enforce the declared size or content type — S3
   checks the signature, not the caller's honesty — so Day 3 verifies the
-  landed object before anything is processed.
+  landed object before anything is processed (below). When the slot
+  declared a SHA-256, the presigned PUT now carries it as the S3
+  checksum, so S3 itself rejects bytes that do not hash to it and
+  stores the checksum for the processor to read back.
 - **Status only moves forward:** `received -> processing -> approved /
   rejected`, with `approved` and `rejected` terminal. A rejected invoice
   needs a corrected re-issue from the supplier, not a quiet flip back.
@@ -77,8 +87,10 @@ DynamoDB (on-demand, PITR, encrypted)     v
   allowed. Rejecting requires a `reason`; every move appends to an
   append-only `statusHistory` (destination, time, actor, reason). Known
   limit carried from Day 1: the duplicate guard also blocks re-uploading
-  the same supplier/number/amount after a rejection; a supersede path
-  belongs with the Day 3 processing work.
+  the same supplier/number/amount after a rejection — including a
+  Day 3 verification rejection. A supersede path is still owed; it
+  needs its own design (who may supersede, what happens to the old
+  file) rather than a quiet guard bypass, so it is not faked here.
 - **The read side is firm-scoped and cursor-paginated.** `firmId` is
   required on every read, and another firm's invoice id answers the same
   `404` as an unknown id, so reads never confirm an invoice exists under
@@ -93,19 +105,45 @@ DynamoDB (on-demand, PITR, encrypted)     v
   header (`x-inbox-secret`), compared in constant time, passed as a
   `NoEcho` parameter at deploy time and never committed. A missing
   configured secret fails closed.
-- **Least privilege, written out.** The function may transact-write its
-  own table, read inside a firm's partition (`GetItem`/`Query`),
-  conditionally update status, and presign PUTs under `firms/*` in its own
-  bucket. Still no Scan, no Delete, and no `GetObject` — downloading
-  invoice files gets its own review on a later day. The bucket blocks all
-  public access, is encrypted and versioned; access logs carry no request
-  body.
+- **Landed-file verification gates processing (Day 3).** S3 notifies a
+  separate processor Lambda for every object created under `firms/`. It
+  parses the key back to firm + invoice, heads the object (metadata
+  only — invoice bytes never enter Lambda), and compares size, content
+  type and, when declared, SHA-256 with the upload slot. A match moves
+  `received -> processing`; any mismatch moves `received -> rejected`
+  with every mismatch as the reason, so a wrong file is quarantined by
+  status: it stays in the private bucket for inspection but can never
+  be approved or paid from. The verdict is stored on the record
+  (`verification`: landed size/type/etag/version, checksum checked or
+  not, mismatches, time) and returned by the read side. Details that
+  matter: the etag is an object-version identity for idempotency,
+  never treated as a content checksum; a declared SHA-256 that S3
+  cannot report back is a mismatch, not a pass; stray files under an
+  invoice prefix that are not the exact slot key are ignored rather
+  than rejecting the invoice; S3 notifications are at-least-once, so
+  re-delivery of the same object version is a recognised duplicate
+  with no second history entry, and a different version landing after
+  the decision changes nothing. The status move is the same conditional
+  DynamoDB write as Day 2 (only from `received`), so the processor and
+  a human reviewer racing cannot both win. Transient failures throw
+  after the rest of the batch, so Lambda retries the event and the
+  idempotent outcomes make that retry safe.
+- **Least privilege, written out.** The HTTP function may transact-write
+  its own table, read inside a firm's partition (`GetItem`/`Query`),
+  conditionally update status, and presign PUTs under `firms/*` in its
+  own bucket. Still no Scan, no Delete, and no `GetObject` on that
+  function. The Day 3 processor is a separate function with its own
+  policy: `GetItem`/`UpdateItem` on the table and `s3:GetObject` under
+  `firms/*` only (HeadObject needs it), no secret, no presigning, no
+  list/delete. Downloading invoice files to a person still gets its
+  own review on a later day. The bucket blocks all public access, is
+  encrypted and versioned; access logs carry no request body.
 - **No dependencies.** The AWS SDK v3 bundled with the `nodejs20.x` Lambda
   runtime is required lazily in `src/store.js` / `src/uploader.js`, so
   tests run the real handler logic against an in-memory store and a fake
   uploader with no `npm install`.
 
-## API contract (Days 1–2)
+## API contract (Days 1–3)
 
 `POST /upload-slots` with header `x-inbox-secret: <secret>`
 
@@ -179,6 +217,24 @@ read.
 
 Day 1 records predate `statusHistory`; they report an empty history until
 their first status move rather than a fabricated one.
+
+### Landed-file verification (Day 3)
+
+No new HTTP route: verification is driven by the S3 `ObjectCreated`
+notification under `firms/`. After the caller PUTs the file to the
+presigned URL, the processor heads the object and compares it with the
+slot declared in `POST /upload-slots`:
+
+| Landed file | Result |
+|---|---|
+| Size, content type and declared SHA-256 (if any) all match | `received -> processing`, actor `landed-file-check`, `verification.ok: true` on the record. |
+| Any mismatch (including a declared SHA-256 S3 cannot report) | `received -> rejected`, reason lists every mismatch, `verification.ok: false`. The file stays in the bucket; the invoice cannot be approved from it. |
+| Same object version notified again | No change, no second history entry (at-least-once delivery is normal). |
+| New version PUT after the decision, stray non-slot key, unknown invoice | No change to the invoice; the first decided version stays on record. |
+
+`GET /invoices/{invoiceId}` now also returns the declared `file` and the
+`verification` object (`null` until the processor has checked the landed
+file). There is still no download route.
 
 ## Run the tests
 

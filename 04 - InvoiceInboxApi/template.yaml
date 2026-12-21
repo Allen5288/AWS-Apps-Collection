@@ -1,13 +1,17 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Invoice Inbox API (Day 2 of 5): a bookkeeping firm receives supplier
+  Invoice Inbox API (Day 3 of 5): a bookkeeping firm receives supplier
   invoices. POST /upload-slots validates invoice metadata, records the
   invoice in DynamoDB with a duplicate guard, and returns a short-lived
   presigned PUT so the file goes straight to a private S3 bucket.
   GET /invoices and GET /invoices/{invoiceId} are the read side;
   POST /invoices/{invoiceId}/status moves an invoice through the guarded
-  received -> processing -> approved / rejected flow.
+  received -> processing -> approved / rejected flow. An S3
+  ObjectCreated notification under firms/ invokes the processor
+  function, which verifies the landed file (size, content type,
+  SHA-256 when declared) against the upload slot before the invoice
+  may move to processing; a mismatch rejects it with the reasons.
 
 Parameters:
   InboxSecret:
@@ -96,8 +100,9 @@ Resources:
         # duplicate guard, read records back inside the firm's partition
         # (GetItem/Query), conditionally update status, and presign PUTs
         # under the firms/ prefix only. Still no Scan, no Delete, and no
-        # GetObject — downloading invoice files is a later day, with its
-        # own review.
+        # GetObject on this function — reading landed files belongs to
+        # the processor function below, and downloading invoice files to
+        # a person is a later day, with its own review.
         - Statement:
             - Effect: Allow
               Action:
@@ -142,6 +147,54 @@ Resources:
     DependsOn: InvoiceInboxFunction
     Properties:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-invoice-inbox'
+      RetentionInDays: 14
+
+  # Day 3: landed-file verification. Separate function, separate policy:
+  # it can head objects under firms/* (HeadObject needs s3:GetObject)
+  # and conditionally update its own table, and that is all. It never
+  # receives the inbox secret, cannot presign uploads, and cannot list
+  # or delete anything. S3 invokes it for every object created under
+  # firms/; re-delivery is idempotent in the processor, and a transient
+  # failure throws so Lambda retries the event.
+  InvoiceFileProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-invoice-file-processor'
+      CodeUri: src/
+      Handler: index.processor
+      ReservedConcurrentExecutions: 5
+      Environment:
+        Variables:
+          INVOICES_TABLE: !Ref InvoicesTable
+          INVOICE_BUCKET: !Ref InvoiceBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt InvoicesTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub '${InvoiceBucket.Arn}/firms/*'
+      Events:
+        InvoiceFileLanded:
+          Type: S3
+          Properties:
+            Bucket: !Ref InvoiceBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: firms/
+
+  InvoiceFileProcessorLogGroup:
+    Type: AWS::Logs::LogGroup
+    DependsOn: InvoiceFileProcessorFunction
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-invoice-file-processor'
       RetentionInDays: 14
 
 Outputs:

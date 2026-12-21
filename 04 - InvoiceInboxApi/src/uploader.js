@@ -7,8 +7,10 @@
 //
 // Note: a presigned PUT URL does not by itself enforce the declared
 // content type or size — S3 checks the signature, not the caller's honesty.
-// Day 1 validates the declared metadata and scopes the key; verifying the
-// landed object (size, type, checksum) before processing is a later day.
+// Day 3 closes that gap two ways: when the slot declared a SHA-256, the
+// presigned PUT carries it as the S3 checksum, so S3 rejects bytes that
+// do not hash to it; and the landed object is verified against the slot
+// (size, type, checksum) before the invoice may move to processing.
 
 function createS3Uploader(bucketName) {
   if (!bucketName) throw new Error('INVOICE_BUCKET is not configured');
@@ -23,16 +25,25 @@ function createS3Uploader(bucketName) {
   }
 
   return {
-    async createUpload({ key, contentType, expiresInSeconds }) {
+    async createUpload({ key, contentType, sha256, expiresInSeconds }) {
       const { s3: sdk, presigner: signer } = load();
       const client = new sdk.S3Client({});
+      // Declared SHA-256 (hex at intake) becomes the S3 checksum
+      // (base64 on the wire): S3 then refuses a PUT whose bytes hash to
+      // anything else, and HeadObject can report it back on Day 3.
+      const checksumSha256 = sha256
+        ? Buffer.from(sha256, 'hex').toString('base64')
+        : undefined;
       const command = new sdk.PutObjectCommand({
         Bucket: bucketName,
         Key: key,
         ContentType: contentType,
+        ChecksumSHA256: checksumSha256,
       });
       const url = await signer.getSignedUrl(client, command, { expiresIn: expiresInSeconds });
-      return { url, method: 'PUT', headers: { 'content-type': contentType } };
+      const headers = { 'content-type': contentType };
+      if (checksumSha256) headers['x-amz-checksum-sha256'] = checksumSha256;
+      return { url, method: 'PUT', headers };
     },
   };
 }
