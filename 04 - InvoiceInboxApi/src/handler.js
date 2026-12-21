@@ -73,7 +73,7 @@ function parseJsonBody(event) {
  *                                -> { updated: true, record }
  *                                 | { updated: false, reason: 'not_found' }
  *                                 | { updated: false, reason: 'conflict', currentStatus }
- *   uploader.createUpload({ key, contentType, sizeBytes, expiresInSeconds })
+ *   uploader.createUpload({ key, contentType, sizeBytes, sha256, expiresInSeconds })
  *                                -> { url, method, headers }
  */
 function createHandler({ store, uploader, inboxSecret, now, idGen }) {
@@ -120,6 +120,7 @@ function createHandler({ store, uploader, inboxSecret, now, idGen }) {
         key: record.objectKey,
         contentType: record.file.contentType,
         sizeBytes: record.file.sizeBytes,
+        sha256: record.file.sha256,
         expiresInSeconds: UPLOAD_TTL_SECONDS,
       });
     } catch {

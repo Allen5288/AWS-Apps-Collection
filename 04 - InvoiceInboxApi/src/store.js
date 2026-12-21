@@ -7,6 +7,7 @@ const { allowedFrom, applyTransition, encodeCursor } = require('./invoices');
 //   listInvoices(query)        one page of a firm's invoices (Day 2)
 //   getInvoice(firmId, id)     one record, or null (Day 2)
 //   transitionInvoice(move)    guarded status move (Day 2)
+//   applyVerification(move)    landed-file verdict, only from received (Day 3)
 // Two implementations: in-memory for tests, DynamoDB for the deployed
 // stack. The in-memory one deliberately mirrors the DynamoDB paging
 // semantics (evaluate `limit` records in key order, then apply the status
@@ -60,6 +61,27 @@ function createMemoryStore() {
         return { updated: false, reason: 'conflict', currentStatus: record.status };
       }
       const updated = applyTransition(record, { to, at, actor, reason });
+      byId.set(invoiceId, updated);
+      return { updated: true, record: clone(updated) };
+    },
+
+    async applyVerification({ firmId, invoiceId, to, at, actor, reason, verification }) {
+      const record = byId.get(invoiceId);
+      if (!record || record.firmId !== firmId) return { updated: false, reason: 'not_found' };
+      // Same object version re-delivered: already decided, change
+      // nothing and append no second history entry.
+      if (record.verification && record.verification.landedId === verification.landedId) {
+        return { updated: false, reason: 'duplicate', currentStatus: record.status };
+      }
+      // Only a still-`received` invoice can be verified into its next
+      // status; a reviewer (or an earlier file version) got there first.
+      if (record.status !== 'received') {
+        return { updated: false, reason: 'conflict', currentStatus: record.status };
+      }
+      const updated = {
+        ...applyTransition(record, { to, at, actor, reason }),
+        verification,
+      };
       byId.set(invoiceId, updated);
       return { updated: true, record: clone(updated) };
     },
@@ -228,6 +250,50 @@ function createDynamoStore(tableName) {
           // from "exists, but not in a status that can move there".
           const current = await getInvoice(firmId, invoiceId);
           if (!current) return { updated: false, reason: 'not_found' };
+          return { updated: false, reason: 'conflict', currentStatus: current.status };
+        }
+        throw err;
+      }
+    },
+
+    async applyVerification({ firmId, invoiceId, to, at, actor, reason, verification }) {
+      const { client: doc, commands: lib } = load();
+      try {
+        // Conditional on still being `received`: the processor and a
+        // human reviewer racing the same invoice cannot both move it,
+        // and a re-delivered event for an already-decided invoice
+        // cannot append a second history entry.
+        const result = await doc.send(
+          new lib.UpdateCommand({
+            TableName: tableName,
+            Key: { pk: `FIRM#${firmId}`, sk: `INVOICE#${invoiceId}` },
+            UpdateExpression:
+              'SET #status = :to, updatedAt = :at, verification = :verification, ' +
+              'statusHistory = list_append(if_not_exists(statusHistory, :empty), :entry)',
+            ConditionExpression: 'attribute_exists(pk) AND #status = :received',
+            ExpressionAttributeNames: { '#status': 'status' },
+            ExpressionAttributeValues: {
+              ':to': to,
+              ':at': at,
+              ':verification': verification,
+              ':empty': [],
+              ':entry': [{ to, at, actor: actor || null, reason: reason || null }],
+              ':received': 'received',
+            },
+            ReturnValues: 'ALL_NEW',
+          })
+        );
+        return { updated: true, record: stripKeys(result.Attributes) };
+      } catch (err) {
+        if (err && err.name === 'ConditionalCheckFailedException') {
+          const current = await getInvoice(firmId, invoiceId);
+          if (!current) return { updated: false, reason: 'not_found' };
+          if (
+            current.verification &&
+            current.verification.landedId === verification.landedId
+          ) {
+            return { updated: false, reason: 'duplicate', currentStatus: current.status };
+          }
           return { updated: false, reason: 'conflict', currentStatus: current.status };
         }
         throw err;

@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 
-// Invoice Inbox case, Days 1-2: validate invoice metadata, decide where
+// Invoice Inbox case, Days 1-3: validate invoice metadata, decide where
 // the uploaded file will live, fingerprint an invoice so the same supplier
 // invoice can never be booked twice, and (Day 2) parse the read-side query
 // and status-move requests. Everything in this module is pure — no AWS
@@ -390,6 +390,11 @@ function toPublicInvoice(record) {
     currency: record.currency,
     status: record.status,
     objectKey: record.objectKey,
+    // Declared slot file and (Day 3) what verification found when the
+    // file landed; null until the processor has checked it. The landed
+    // etag/version are identifiers for audit, not download handles.
+    file: record.file || null,
+    verification: record.verification || null,
     receivedAt: record.receivedAt,
     updatedAt: record.updatedAt,
     // Day 1 records predate the history field; they report an empty
