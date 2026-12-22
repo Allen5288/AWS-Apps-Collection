@@ -395,6 +395,9 @@ function toPublicInvoice(record) {
     // etag/version are identifiers for audit, not download handles.
     file: record.file || null,
     verification: record.verification || null,
+    // Day 4 extraction verdict (matched / needs-review with per-field
+    // checks); null until the worker has read the verified file.
+    extraction: record.extraction || null,
     receivedAt: record.receivedAt,
     updatedAt: record.updatedAt,
     // Day 1 records predate the history field; they report an empty

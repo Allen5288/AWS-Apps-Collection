@@ -5,6 +5,9 @@ const { createProcessor } = require('./processor');
 const { createDynamoStore } = require('./store');
 const { createS3Uploader } = require('./uploader');
 const { createS3Inspector } = require('./inspector');
+const { createWorker } = require('./worker');
+const { createTextractExtractor } = require('./extractor');
+const { createSqsQueue } = require('./queue');
 
 // Built once per execution environment and reused across warm invocations.
 // A missing table/bucket name throws at cold start rather than silently
@@ -13,10 +16,14 @@ const { createS3Inspector } = require('./inspector');
 // landed-file verification function. They are separate Lambda functions
 // in the template with separate policies — the processor can head
 // objects under firms/*, the HTTP function cannot read invoice files,
-// and the processor never sees the inbox secret.
+// and the processor never sees the inbox secret. Day 4 adds a third:
+// `worker` drains the extraction queue the processor feeds after a file
+// verifies, reads the fields off the file and reconciles them with the
+// declared metadata. It is the only function that may call Textract.
 let cachedStore;
 let cachedHandler;
 let cachedProcessor;
+let cachedWorker;
 
 function store() {
   if (!cachedStore) cachedStore = createDynamoStore(process.env.INVOICES_TABLE);
@@ -40,7 +47,19 @@ exports.processor = async (event) => {
       store: store(),
       inspector: createS3Inspector(process.env.INVOICE_BUCKET),
       bucketName: process.env.INVOICE_BUCKET,
+      queue: createSqsQueue(process.env.EXTRACTION_QUEUE_URL),
     });
   }
   return cachedProcessor(event);
+};
+
+exports.worker = async (event) => {
+  if (!cachedWorker) {
+    cachedWorker = createWorker({
+      store: store(),
+      extractor: createTextractExtractor(),
+      bucketName: process.env.INVOICE_BUCKET,
+    });
+  }
+  return cachedWorker(event);
 };

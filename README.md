@@ -127,10 +127,10 @@ A small cafe / retail shop takes orders from several systems, and each one retri
 
 ### 04 - Invoice Inbox API
 
-**Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon S3, Amazon DynamoDB
+**Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon S3, Amazon DynamoDB, Amazon SQS, Amazon Textract
 **Architecture**: A bookkeeping firm receives supplier invoices; the API validates the metadata, records each invoice exactly once in DynamoDB, and returns a short-lived presigned PUT so the file goes straight to a private S3 bucket
 
-The same supplier invoice arriving by email and through a portal is how small businesses pay twice. This case builds the receiving end so that cannot happen quietly — and catches a mistyped ABN at intake instead of at BAS time. **Day 3 of 5, not deployed.**
+The same supplier invoice arriving by email and through a portal is how small businesses pay twice. This case builds the receiving end so that cannot happen quietly — and catches a mistyped ABN at intake instead of at BAS time. **Day 4 of 5, not deployed.**
 
 **Key Features**:
 
@@ -140,8 +140,9 @@ The same supplier invoice arriving by email and through a portal is how small bu
 - Status moves (Day 2): `POST /invoices/{invoiceId}/status`, forward-only `received -> processing -> approved / rejected`, enforced by a conditional DynamoDB update so racing reviewers cannot both win (`409` with current status + allowed moves); rejection requires a reason; append-only `statusHistory`
 - Private, versioned, encrypted S3 bucket (Block Public Access on); least-privilege per-function policies (HTTP function: own table, `firms/*` PUTs only, no `GetObject`; processor: table update + `firms/*` head only, no secret); shared-secret header auth as a `NoEcho` parameter; API throttling; 14-day access logs with no request body
 - Landed-file verification (Day 3): an S3 `ObjectCreated` notification under `firms/` invokes a separate processor Lambda that heads the landed object and checks size, content type and declared SHA-256 against the upload slot — match moves `received -> processing`, mismatch rejects with every reason; re-delivery of the same object version is idempotent, and the verdict is stored on the record
-- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (49 tests)
-- Planned: Day 4 operations, Day 5 cost + retention + cleanup
+- Extraction + reconciliation (Day 4): a verified invoice is queued (SQS + dead-letter queue) for a worker that reads supplier/number/dates/total/GST off the file (Textract `AnalyzeExpense` behind a seam) and reconciles them against the declared metadata — `matched` or `needs-review` with every disagreement listed, still in `processing` for a human to approve; at-least-once delivery is idempotent and the first verdict wins
+- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (63 tests)
+- Planned: Day 5 operations, cost + retention + cleanup
 
 **AWS Services Used**:
 
@@ -149,6 +150,8 @@ The same supplier invoice arriving by email and through a portal is how small bu
 - AWS Lambda (Compute)
 - Amazon S3 (Private invoice file storage, presigned uploads)
 - Amazon DynamoDB (Invoice records + duplicate guards)
+- Amazon SQS (Extraction queue + dead-letter queue)
+- Amazon Textract (Invoice field extraction)
 
 [📖 View Project Details](./04%20-%20InvoiceInboxApi/README.md)
 

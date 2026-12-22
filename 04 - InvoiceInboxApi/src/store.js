@@ -8,6 +8,8 @@ const { allowedFrom, applyTransition, encodeCursor } = require('./invoices');
 //   getInvoice(firmId, id)     one record, or null (Day 2)
 //   transitionInvoice(move)    guarded status move (Day 2)
 //   applyVerification(move)    landed-file verdict, only from received (Day 3)
+//   applyExtraction(move)      extraction verdict, only from processing,
+//                              once per invoice (Day 4)
 // Two implementations: in-memory for tests, DynamoDB for the deployed
 // stack. The in-memory one deliberately mirrors the DynamoDB paging
 // semantics (evaluate `limit` records in key order, then apply the status
@@ -82,6 +84,26 @@ function createMemoryStore() {
         ...applyTransition(record, { to, at, actor, reason }),
         verification,
       };
+      byId.set(invoiceId, updated);
+      return { updated: true, record: clone(updated) };
+    },
+
+    async applyExtraction({ firmId, invoiceId, at, extraction }) {
+      const record = byId.get(invoiceId);
+      if (!record || record.firmId !== firmId) return { updated: false, reason: 'not_found' };
+      // First extraction wins: a re-delivered job must not overwrite
+      // the verdict a reviewer may already be looking at.
+      if (record.extraction) {
+        return { updated: false, reason: 'duplicate', currentStatus: record.status };
+      }
+      // Only a still-`processing` invoice takes an extraction verdict;
+      // a reviewer who approved/rejected during extraction wins.
+      if (record.status !== 'processing') {
+        return { updated: false, reason: 'conflict', currentStatus: record.status };
+      }
+      // Not a status move, so no history entry — the extraction object
+      // carries its own time, provider and per-field checks.
+      const updated = { ...record, extraction, updatedAt: at };
       byId.set(invoiceId, updated);
       return { updated: true, record: clone(updated) };
     },
@@ -292,6 +314,42 @@ function createDynamoStore(tableName) {
             current.verification &&
             current.verification.landedId === verification.landedId
           ) {
+            return { updated: false, reason: 'duplicate', currentStatus: current.status };
+          }
+          return { updated: false, reason: 'conflict', currentStatus: current.status };
+        }
+        throw err;
+      }
+    },
+
+    async applyExtraction({ firmId, invoiceId, at, extraction }) {
+      const { client: doc, commands: lib } = load();
+      try {
+        // Conditional on still being `processing` with no extraction
+        // yet: SQS re-delivery cannot overwrite the first verdict, and
+        // a reviewer moving the invoice during extraction wins.
+        const result = await doc.send(
+          new lib.UpdateCommand({
+            TableName: tableName,
+            Key: { pk: `FIRM#${firmId}`, sk: `INVOICE#${invoiceId}` },
+            UpdateExpression: 'SET extraction = :extraction, updatedAt = :at',
+            ConditionExpression:
+              'attribute_exists(pk) AND #status = :processing AND attribute_not_exists(extraction)',
+            ExpressionAttributeNames: { '#status': 'status' },
+            ExpressionAttributeValues: {
+              ':extraction': extraction,
+              ':at': at,
+              ':processing': 'processing',
+            },
+            ReturnValues: 'ALL_NEW',
+          })
+        );
+        return { updated: true, record: stripKeys(result.Attributes) };
+      } catch (err) {
+        if (err && err.name === 'ConditionalCheckFailedException') {
+          const current = await getInvoice(firmId, invoiceId);
+          if (!current) return { updated: false, reason: 'not_found' };
+          if (current.extraction) {
             return { updated: false, reason: 'duplicate', currentStatus: current.status };
           }
           return { updated: false, reason: 'conflict', currentStatus: current.status };

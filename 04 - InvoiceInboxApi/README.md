@@ -6,8 +6,8 @@ twice is the expensive mistake, and chasing a mistyped ABN at BAS time is
 the annoying one. This case builds the receiving end properly: an API that
 validates the invoice metadata up front, records the invoice exactly once,
 and hands back a short-lived upload slot so the file itself goes straight
-to a private S3 bucket. **Day 3 of 5 — intake, read side, status moves and landed-file
-verification. Not deployed.**
+to a private S3 bucket. **Day 4 of 5 — intake, read side, status moves,
+landed-file verification and extraction/reconciliation. Not deployed.**
 
 ## What this is for
 
@@ -19,13 +19,18 @@ without invoice files ever sitting in a public bucket or an email thread.
   the status model.
 - **Day 2:** read side (list/get with status filter and cursor
   pagination) and guarded status moves with append-only history.
-- **Day 3 (this commit):** landed-file verification — an S3
-  `ObjectCreated` notification invokes a processor Lambda that checks
-  the file that actually landed (size, content type, SHA-256 when
-  declared) against the upload slot before the invoice may move to
-  `processing`.
-- **Planned:** Day 4 operations (alarms, dashboard, runbook); Day 5
-  cost, retention and cleanup.
+- **Day 3:** landed-file verification — an S3 `ObjectCreated`
+  notification invokes a processor Lambda that checks the file that
+  actually landed (size, content type, SHA-256 when declared) against
+  the upload slot before the invoice may move to `processing`.
+- **Day 4 (this commit):** processing seam — a verified invoice is
+  queued (SQS + dead-letter queue) for an extraction worker that reads
+  the fields off the file (Textract `AnalyzeExpense` behind a seam) and
+  reconciles them against the declared metadata: `matched` or
+  `needs-review` with every disagreement listed, still in `processing`
+  for a human to approve.
+- **Planned:** Day 5 operations, cost, retention and cleanup (alarms,
+  dashboard, runbook, deploy notes).
 
 ## Architecture
 
@@ -51,7 +56,15 @@ DynamoDB (on-demand, PITR, encrypted)     v
       |  directly to S3 (presigned URL)     v
       |                               Processor Lambda (Day 3)
       +---- conditional update: HeadObject, verify size/type/SHA-256
-            received -> processing (match) or -> rejected (mismatch)
+      |     received -> processing (match) or -> rejected (mismatch)
+      |                                   | verified: enqueue job
+      |                                   v
+      |                             SQS queue -> DLQ after 3 receives
+      |                                   |
+      |                                   v
+      +---- conditional update    Extraction worker (Day 4)
+            extraction verdict    Textract AnalyzeExpense on the
+            (still processing)    verified object; reconcile fields
 ```
 
 - **Duplicate detection is the core design point.** The fingerprint is
@@ -128,6 +141,39 @@ DynamoDB (on-demand, PITR, encrypted)     v
   a human reviewer racing cannot both win. Transient failures throw
   after the rest of the batch, so Lambda retries the event and the
   idempotent outcomes make that retry safe.
+- **Extraction is a second pair of eyes, not an approver (Day 4).**
+  Verification proved the landed file is the file that was declared;
+  it says nothing about whether the file's *contents* agree with the
+  declaration — a caller can declare $1,210 and upload an invoice for
+  $2,420 with a perfectly matching size and checksum. So a verified
+  invoice is queued for a worker that reads supplier, invoice number,
+  dates, total and GST off the file and reconciles each against the
+  declared record. Required fields (supplier, number, issue date,
+  total) must be found, read at confidence ≥ 0.80 and agree exactly —
+  money to the cent, no tolerance, because the declared total is what
+  would be paid. Optional declared fields (ABN, due date, GST,
+  currency) must agree when read; not being printed on the file is
+  noted, not blocking. The verdict (`extraction`: `matched` /
+  `needs-review`, per-field checks, problems, provider, time) is
+  stored on the record and returned by the read side; the invoice
+  stays in `processing` either way, because approval is a human
+  decision and a misread digit is not grounds to reject a supplier
+  invoice either. The queue is the seam: verification and extraction
+  fail differently (extraction is slower and depends on a document
+  service), so the processor enqueues and moves on, the worker reports
+  partial-batch failures, and a job that keeps failing dead-letters
+  with its message intact after 3 receives. SQS is at-least-once, so
+  the worker is idempotent: an already-extracted invoice is
+  acknowledged with no second extraction call, the first verdict wins
+  (conditional update, only from `processing`), and a reviewer who
+  moves the invoice mid-extraction wins over the verdict. A job naming
+  an unverified object version, an unknown invoice or another firm's
+  key is acknowledged, never run. Honest limits: the synchronous
+  `AnalyzeExpense` call reads one document — multi-page PDFs need the
+  asynchronous flow, a later design; the adapter maps the summary
+  fields this case reconciles and does not claim an ABN reading (the
+  reconciliation checks one when a provider returns it); printed dates
+  are read day-first, as Australian invoices print them.
 - **Least privilege, written out.** The HTTP function may transact-write
   its own table, read inside a firm's partition (`GetItem`/`Query`),
   conditionally update status, and presign PUTs under `firms/*` in its
@@ -135,15 +181,23 @@ DynamoDB (on-demand, PITR, encrypted)     v
   function. The Day 3 processor is a separate function with its own
   policy: `GetItem`/`UpdateItem` on the table and `s3:GetObject` under
   `firms/*` only (HeadObject needs it), no secret, no presigning, no
-  list/delete. Downloading invoice files to a person still gets its
+  list/delete, plus `sqs:SendMessage` on the extraction queue only.
+  The Day 4 worker is a third function: table `GetItem`/`UpdateItem`,
+  `s3:GetObject` under `firms/*` (Textract reads the object under its
+  role) and `textract:AnalyzeExpense` — the one necessarily unscoped
+  action, since Textract does not support resource-level permissions;
+  it can only read a document the caller names, and the worker only
+  ever names the verified slot key. Reserved concurrency 2 caps how
+  fast extraction can spend. Downloading invoice files to a person
+  still gets its
   own review on a later day. The bucket blocks all public access, is
   encrypted and versioned; access logs carry no request body.
 - **No dependencies.** The AWS SDK v3 bundled with the `nodejs20.x` Lambda
-  runtime is required lazily in `src/store.js` / `src/uploader.js`, so
-  tests run the real handler logic against an in-memory store and a fake
-  uploader with no `npm install`.
+  runtime is required lazily in the store/uploader/inspector/queue/
+  extractor seams, so tests run the real logic against an in-memory
+  store and fakes with no `npm install`.
 
-## API contract (Days 1–3)
+## API contract (Days 1–4)
 
 `POST /upload-slots` with header `x-inbox-secret: <secret>`
 
@@ -236,6 +290,22 @@ slot declared in `POST /upload-slots`:
 `verification` object (`null` until the processor has checked the landed
 file). There is still no download route.
 
+### Extraction and reconciliation (Day 4)
+
+No new HTTP route: a verified invoice is queued automatically. The
+worker reads the fields off the verified file and stores an
+`extraction` object on the record, returned by the read side (`null`
+until the worker has run):
+
+| Extraction result | Meaning |
+|---|---|
+| `extraction.status: "matched"` | Every required field was found on the file, read confidently and agrees with the declaration. Ready for a reviewer to approve. |
+| `extraction.status: "needs-review"` | `extraction.problems` lists each disagreement, missing required field or low-confidence read; `extraction.checks` shows every field's outcome. The invoice stays in `processing` — fix the declaration or query the supplier, then approve/reject as usual. |
+| `extraction: null` while `processing` | Not extracted yet (queued, retrying, or dead-lettered — Day 5 adds the alarm). Do not approve on the declaration alone. |
+
+Extraction never moves the status: `processing -> approved / rejected`
+remains a human move through `POST /invoices/{invoiceId}/status`.
+
 ## Run the tests
 
 ```bash
@@ -248,6 +318,9 @@ npm test   # node --test, no dependencies to install
 `deploy.sh` wraps `sam validate`, `sam build` and `sam deploy`
 (ap-southeast-2 by default, secret from the `INBOX_SECRET` environment
 variable). **The stack has not been deployed** — there is no live
-endpoint, and the template has only had text-level checks in
-`tests/template.test.js`, not a real `sam validate` / deploy against an
-AWS account. Cost notes come on Day 5; no numbers are claimed before then.
+endpoint, no real Textract/SQS/S3/DynamoDB call has been made, and the
+template has only had text-level checks in `tests/template.test.js`,
+not a real `sam validate` / deploy against an AWS account. The
+extraction worker is exercised against a fake extractor implementing
+the same seam as the Textract adapter. Cost notes come on Day 5; no
+numbers are claimed before then.

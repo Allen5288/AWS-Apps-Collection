@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Invoice Inbox API (Day 3 of 5): a bookkeeping firm receives supplier
+  Invoice Inbox API (Day 4 of 5): a bookkeeping firm receives supplier
   invoices. POST /upload-slots validates invoice metadata, records the
   invoice in DynamoDB with a duplicate guard, and returns a short-lived
   presigned PUT so the file goes straight to a private S3 bucket.
@@ -11,7 +11,11 @@ Description: >
   ObjectCreated notification under firms/ invokes the processor
   function, which verifies the landed file (size, content type,
   SHA-256 when declared) against the upload slot before the invoice
-  may move to processing; a mismatch rejects it with the reasons.
+  may move to processing; a mismatch rejects it with the reasons. A
+  verified invoice is queued (SQS, with a dead-letter queue) for the
+  extraction worker, which reads the fields off the file with Textract
+  AnalyzeExpense and reconciles them against the declared metadata —
+  matched or needs-review, still in processing for a human to approve.
 
 Parameters:
   InboxSecret:
@@ -167,6 +171,7 @@ Resources:
         Variables:
           INVOICES_TABLE: !Ref InvoicesTable
           INVOICE_BUCKET: !Ref InvoiceBucket
+          EXTRACTION_QUEUE_URL: !Ref ExtractionQueue
       Policies:
         - Statement:
             - Effect: Allow
@@ -178,6 +183,12 @@ Resources:
               Action:
                 - s3:GetObject
               Resource: !Sub '${InvoiceBucket.Arn}/firms/*'
+            # Day 4: hand verified invoices to the extraction queue.
+            # Send only, this queue only — it cannot read jobs back.
+            - Effect: Allow
+              Action:
+                - sqs:SendMessage
+              Resource: !GetAtt ExtractionQueue.Arn
       Events:
         InvoiceFileLanded:
           Type: S3
@@ -197,6 +208,78 @@ Resources:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-invoice-file-processor'
       RetentionInDays: 14
 
+  # Day 4: extraction queue. Verification and extraction fail
+  # differently — extraction is slower and depends on a document
+  # service — so they are decoupled by SQS: the processor enqueues,
+  # the worker drains with partial-batch failures, and a job that
+  # keeps failing lands in the dead-letter queue with its message
+  # intact instead of being retried forever or dropped. Visibility
+  # timeout is 6x the worker timeout, per SQS/Lambda guidance.
+  ExtractionDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600 # 14 days to inspect a poison job
+
+  ExtractionQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 360
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ExtractionDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  # Day 4 extraction worker: the only function that may call Textract,
+  # and the only one besides the processor that can read invoice files
+  # (Textract reads the object from S3 under this role). It has no
+  # inbox secret, cannot presign, cannot send to the queue it drains,
+  # and reserved concurrency caps how fast extraction can spend.
+  InvoiceExtractionWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-invoice-extraction-worker'
+      CodeUri: src/
+      Handler: index.worker
+      Timeout: 60
+      ReservedConcurrentExecutions: 2
+      Environment:
+        Variables:
+          INVOICES_TABLE: !Ref InvoicesTable
+          INVOICE_BUCKET: !Ref InvoiceBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt InvoicesTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub '${InvoiceBucket.Arn}/firms/*'
+            # AnalyzeExpense does not support resource-level
+            # permissions, so this one action is necessarily unscoped;
+            # it can only read a document the caller names, and this
+            # function only ever names the verified slot key.
+            - Effect: Allow
+              Action:
+                - textract:AnalyzeExpense
+              Resource: '*'
+      Events:
+        ExtractionJob:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ExtractionQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  InvoiceExtractionWorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    DependsOn: InvoiceExtractionWorkerFunction
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-invoice-extraction-worker'
+      RetentionInDays: 14
+
 Outputs:
   ApiUrl:
     Description: Base URL of the invoice inbox HTTP API
@@ -207,3 +290,9 @@ Outputs:
   InvoicesTableName:
     Description: DynamoDB table holding invoice records and duplicate guards
     Value: !Ref InvoicesTable
+  ExtractionQueueUrl:
+    Description: SQS queue carrying verified invoices to the extraction worker
+    Value: !Ref ExtractionQueue
+  ExtractionDeadLetterQueueUrl:
+    Description: Dead-letter queue for extraction jobs that keep failing
+    Value: !Ref ExtractionDeadLetterQueue
