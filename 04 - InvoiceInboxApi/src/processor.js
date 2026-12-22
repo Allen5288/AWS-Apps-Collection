@@ -20,6 +20,14 @@ const { decodeEventKey, parseObjectKey, verifyLandedFile } = require('./landed')
 // left `received` changes nothing either — the first verified (or
 // rejected) version is the one on record, and the result says so.
 //
+// Day 4: a verified invoice is handed to the extraction queue (SQS) so
+// the worker can read the fields off the file and reconcile them with
+// the declared metadata. Enqueueing is part of this step's success: if
+// it fails, the record throws and Lambda retries the S3 event, and the
+// retry lands on the duplicate path below, which enqueues again — so a
+// verified invoice cannot be stranded in `processing` with no job, and
+// the worker's own idempotency absorbs a double enqueue.
+//
 // Per-record outcomes are returned, not thrown, for anything final
 // (ignored key, unknown invoice, mismatch, duplicate). Only transient
 // failures throw — after the rest of the batch has been processed — so
@@ -29,7 +37,7 @@ const { decodeEventKey, parseObjectKey, verifyLandedFile } = require('./landed')
 
 const ACTOR = 'landed-file-check';
 
-function createProcessor({ store, inspector, bucketName, now }) {
+function createProcessor({ store, inspector, bucketName, queue, now }) {
   const clock = now || (() => new Date());
 
   async function processRecord(s3Record) {
@@ -83,20 +91,46 @@ function createProcessor({ store, inspector, bucketName, now }) {
     });
 
     if (result.updated) {
+      let extractionQueued = false;
+      if (ok && queue) {
+        await queue.enqueue({
+          firmId: parsed.firmId,
+          invoiceId: parsed.invoiceId,
+          objectKey: key,
+          landedId: verification.landedId,
+        });
+        extractionQueued = true;
+      }
       return {
         outcome: ok ? 'verified' : 'rejected',
         key,
         invoiceId: parsed.invoiceId,
         status: to,
         mismatches,
+        extractionQueued,
       };
     }
     if (result.reason === 'duplicate') {
+      // Same version re-delivered. If it verified and is still waiting
+      // in `processing`, enqueue again: the first enqueue may be the
+      // thing that failed and caused this retry. The worker treats a
+      // second job for an already-extracted version as a duplicate.
+      let extractionQueued = false;
+      if (ok && queue && result.currentStatus === 'processing') {
+        await queue.enqueue({
+          firmId: parsed.firmId,
+          invoiceId: parsed.invoiceId,
+          objectKey: key,
+          landedId: verification.landedId,
+        });
+        extractionQueued = true;
+      }
       return {
         outcome: 'duplicate',
         key,
         invoiceId: parsed.invoiceId,
         status: result.currentStatus,
+        extractionQueued,
       };
     }
     if (result.reason === 'not_found') {
