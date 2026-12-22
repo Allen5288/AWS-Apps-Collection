@@ -25,7 +25,10 @@ test('the shared secret is a NoEcho parameter, never a literal', () => {
 });
 
 test('function policies are scoped to this table and bucket, no wildcards', () => {
-  assert.doesNotMatch(template, /Resource: ['"]?\*['"]?\s*$/m);
+  // One deliberate exception: textract:AnalyzeExpense does not support
+  // resource-level permissions, so that single statement is unscoped.
+  assert.equal(template.match(/Resource: '\*'/g).length, 1);
+  assert.match(template, /textract:AnalyzeExpense[\s\S]*?Resource: '\*'/);
   assert.match(template, /dynamodb:TransactWriteItems|TransactWriteItems/);
   assert.match(template, /s3:PutObject/);
   assert.doesNotMatch(template, /s3:\*/);
@@ -58,8 +61,23 @@ test('Day 3 processor: S3 ObjectCreated under firms/, head-only access', () => {
   assert.match(template, /Type: S3\s*\n\s*Properties:\s*\n\s*Bucket: !Ref InvoiceBucket/);
   assert.match(template, /Events: s3:ObjectCreated:\*/);
   assert.match(template, /Name: prefix\s*\n\s*Value: firms\//);
-  // HeadObject needs s3:GetObject, granted once and scoped to firms/*.
-  assert.equal(template.match(/- s3:GetObject/g).length, 1);
+  // HeadObject needs s3:GetObject, scoped to firms/*; Day 4 grants it a
+  // second time to the extraction worker (Textract reads under its role).
+  assert.equal(template.match(/- s3:GetObject/g).length, 2);
   assert.doesNotMatch(template, /s3:ListBucket/);
   assert.doesNotMatch(template, /s3:DeleteObject/);
+});
+
+test('Day 4 extraction: queue + DLQ, worker is the only Textract caller', () => {
+  assert.match(template, /ExtractionQueue:/);
+  assert.match(template, /ExtractionDeadLetterQueue:/);
+  assert.match(template, /maxReceiveCount: 3/);
+  assert.match(template, /VisibilityTimeout: 360/);
+  assert.match(template, /InvoiceExtractionWorkerFunction:/);
+  assert.match(template, /Handler: index\.worker/);
+  assert.match(template, /ReportBatchItemFailures/);
+  assert.equal(template.match(/textract:AnalyzeExpense/g).length, 1);
+  assert.equal(template.match(/sqs:SendMessage/g).length, 1);
+  assert.doesNotMatch(template, /sqs:\*/);
+  assert.doesNotMatch(template, /textract:\*/);
 });
