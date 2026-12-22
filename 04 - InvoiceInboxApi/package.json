@@ -1,5 +1,5 @@
 {
-  "description": "Invoice inbox API (API Gateway HTTP API + Lambda + S3 + DynamoDB, SAM). Day 3 of 5: upload slots with metadata validation and duplicate detection, the read side (list/get with status filter and cursor pagination) and guarded status moves with append-only history, plus landed-file verification (S3 ObjectCreated -> processor Lambda checks size/content type/SHA-256 against the slot before processing). Not deployed.",
+  "description": "Invoice inbox API (API Gateway HTTP API + Lambda + S3 + DynamoDB + SQS + Textract, SAM). Day 4 of 5: upload slots with metadata validation and duplicate detection, the read side (list/get with status filter and cursor pagination) and guarded status moves with append-only history, landed-file verification (S3 ObjectCreated -> processor Lambda checks size/content type/SHA-256 against the slot), then an SQS-queued extraction worker that reads the fields off the verified file and reconciles them against the declared metadata (matched / needs-review, still in processing for a human to approve). Not deployed.",
   "engines": {
     "node": ">=18"
   },
@@ -7,7 +7,7 @@
   "name": "04-invoice-inbox-api",
   "private": true,
   "scripts": {
-    "test": "node --test tests/invoices.test.js tests/handler.test.js tests/read-side.test.js tests/landed.test.js tests/template.test.js"
+    "test": "node --test tests/invoices.test.js tests/handler.test.js tests/read-side.test.js tests/landed.test.js tests/extraction.test.js tests/template.test.js"
   },
-  "version": "0.3.0"
+  "version": "0.4.0"
 }
