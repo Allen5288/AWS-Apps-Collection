@@ -130,7 +130,7 @@ A small cafe / retail shop takes orders from several systems, and each one retri
 **Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon S3, Amazon DynamoDB, Amazon SQS, Amazon Textract
 **Architecture**: A bookkeeping firm receives supplier invoices; the API validates the metadata, records each invoice exactly once in DynamoDB, and returns a short-lived presigned PUT so the file goes straight to a private S3 bucket
 
-The same supplier invoice arriving by email and through a portal is how small businesses pay twice. This case builds the receiving end so that cannot happen quietly — and catches a mistyped ABN at intake instead of at BAS time. **Day 4 of 5, not deployed.**
+The same supplier invoice arriving by email and through a portal is how small businesses pay twice. This case builds the receiving end so that cannot happen quietly — and catches a mistyped ABN at intake instead of at BAS time. **Day 5 of 5 — case complete, not deployed.**
 
 **Key Features**:
 
@@ -141,8 +141,8 @@ The same supplier invoice arriving by email and through a portal is how small bu
 - Private, versioned, encrypted S3 bucket (Block Public Access on); least-privilege per-function policies (HTTP function: own table, `firms/*` PUTs only, no `GetObject`; processor: table update + `firms/*` head only, no secret); shared-secret header auth as a `NoEcho` parameter; API throttling; 14-day access logs with no request body
 - Landed-file verification (Day 3): an S3 `ObjectCreated` notification under `firms/` invokes a separate processor Lambda that heads the landed object and checks size, content type and declared SHA-256 against the upload slot — match moves `received -> processing`, mismatch rejects with every reason; re-delivery of the same object version is idempotent, and the verdict is stored on the record
 - Extraction + reconciliation (Day 4): a verified invoice is queued (SQS + dead-letter queue) for a worker that reads supplier/number/dates/total/GST off the file (Textract `AnalyzeExpense` behind a seam) and reconciles them against the declared metadata — `matched` or `needs-review` with every disagreement listed, still in `processing` for a human to approve; at-least-once delivery is idempotent and the first verdict wins
-- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (63 tests)
-- Planned: Day 5 operations, cost + retention + cleanup
+- Operations (Day 5): six CloudWatch alarms (DLQ, queue age, per-function errors, API 5xx) on one SNS topic + a dashboard; S3 lifecycle expires only noncurrent versions — approved invoices are never auto-deleted; dry-run-first cleanup script for abandoned slots and rejected invoices past the dispute window; cost model with labelled assumptions (≈ USD 8.81/month at 500 invoices/month, extraction-dominated); runbook in `OPERATIONS.md`
+- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test`
 
 **AWS Services Used**:
 
@@ -152,6 +152,7 @@ The same supplier invoice arriving by email and through a portal is how small bu
 - Amazon DynamoDB (Invoice records + duplicate guards)
 - Amazon SQS (Extraction queue + dead-letter queue)
 - Amazon Textract (Invoice field extraction)
+- Amazon CloudWatch + SNS (Alarms and dashboard)
 
 [📖 View Project Details](./04%20-%20InvoiceInboxApi/README.md)
 

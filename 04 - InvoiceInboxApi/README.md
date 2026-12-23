@@ -6,8 +6,9 @@ twice is the expensive mistake, and chasing a mistyped ABN at BAS time is
 the annoying one. This case builds the receiving end properly: an API that
 validates the invoice metadata up front, records the invoice exactly once,
 and hands back a short-lived upload slot so the file itself goes straight
-to a private S3 bucket. **Day 4 of 5 — intake, read side, status moves,
-landed-file verification and extraction/reconciliation. Not deployed.**
+to a private S3 bucket. **Day 5 of 5 — case complete: intake, read side, status moves,
+landed-file verification, extraction/reconciliation, and operations
+(alarms, dashboard, retention, cleanup, cost model). Not deployed.**
 
 ## What this is for
 
@@ -23,14 +24,17 @@ without invoice files ever sitting in a public bucket or an email thread.
   notification invokes a processor Lambda that checks the file that
   actually landed (size, content type, SHA-256 when declared) against
   the upload slot before the invoice may move to `processing`.
-- **Day 4 (this commit):** processing seam — a verified invoice is
+- **Day 4:** processing seam — a verified invoice is
   queued (SQS + dead-letter queue) for an extraction worker that reads
   the fields off the file (Textract `AnalyzeExpense` behind a seam) and
   reconciles them against the declared metadata: `matched` or
   `needs-review` with every disagreement listed, still in `processing`
   for a human to approve.
-- **Planned:** Day 5 operations, cost, retention and cleanup (alarms,
-  dashboard, runbook, deploy notes).
+- **Day 5 (this commit):** operations — six CloudWatch alarms and a
+  dashboard, an S3 lifecycle rule that never expires current invoice
+  files, a retention policy with a dry-run-first cleanup script, a
+  cost model with labelled assumptions, and the runbook
+  (`OPERATIONS.md`). Case complete.
 
 ## Architecture
 
@@ -301,10 +305,39 @@ until the worker has run):
 |---|---|
 | `extraction.status: "matched"` | Every required field was found on the file, read confidently and agrees with the declaration. Ready for a reviewer to approve. |
 | `extraction.status: "needs-review"` | `extraction.problems` lists each disagreement, missing required field or low-confidence read; `extraction.checks` shows every field's outcome. The invoice stays in `processing` — fix the declaration or query the supplier, then approve/reject as usual. |
-| `extraction: null` while `processing` | Not extracted yet (queued, retrying, or dead-lettered — Day 5 adds the alarm). Do not approve on the declaration alone. |
+| `extraction: null` while `processing` | Not extracted yet (queued, retrying, or dead-lettered — the DLQ alarm fires on the last). Do not approve on the declaration alone. |
 
 Extraction never moves the status: `processing -> approved / rejected`
 remains a human move through `POST /invoices/{invoiceId}/status`.
+
+### Operations, retention and cost (Day 5)
+
+No new HTTP route. Six CloudWatch alarms (DLQ not empty, extraction
+queue age, errors on each of the three functions, API 5xx) notify one
+SNS topic — set the `AlarmEmail` parameter at deploy time to subscribe
+an inbox — and one dashboard covers API traffic, queue depth, errors
+and duration. `OPERATIONS.md` is the runbook: what each alarm means,
+the first move, and how stuck invoices present by status.
+
+Retention follows the record, not the bucket: approved invoices are
+financial records and are never auto-deleted, and the S3 lifecycle
+rule only expires *noncurrent* versions (90 days) and aborts
+incomplete multipart uploads (7 days). `scripts/cleanup.js` reports —
+and only with `--apply`, removes — the two safe shapes: abandoned
+upload slots (`received` 30+ days, no file ever landed; the duplicate
+guard goes too, so the invoice can be resubmitted) and rejected
+invoices past a 90-day dispute window. It is dry-run by default, runs
+on operator credentials (no Lambda role has Scan or Delete), and its
+record delete is conditional on the status/`updatedAt` it scanned.
+
+The cost model (`src/operations.js`) prices a month from a workload
+and **assumed** unit prices, to re-check before budgeting — nothing
+has been deployed, so there are no measured numbers. At the default
+workload (500 invoices/month, 1 page, 0.2 MB, retained 60 months) it
+estimates ≈ USD 8.81/month: extraction ≈ 5.00, monitoring ≈ 3.65,
+retained storage ≈ 0.15, everything else rounding. At 50/month the
+dashboard dominates (≈ 4.17 total); at 5,000/month extraction is ~90%
+of ≈ 55.26. Pages per invoice is the lever that matters.
 
 ## Run the tests
 
@@ -322,5 +355,9 @@ endpoint, no real Textract/SQS/S3/DynamoDB call has been made, and the
 template has only had text-level checks in `tests/template.test.js`,
 not a real `sam validate` / deploy against an AWS account. The
 extraction worker is exercised against a fake extractor implementing
-the same seam as the Textract adapter. Cost notes come on Day 5; no
-numbers are claimed before then.
+the same seam as the Textract adapter, and the cleanup script against
+fake seams. The cost figures above are a model with assumed prices,
+not a measured bill. Known next steps if this ever goes live:
+per-caller credentials instead of one shared secret, a download route
+with its own review, supersede-after-rejection, and async extraction
+for multi-page PDFs.

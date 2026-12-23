@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Invoice Inbox API (Day 4 of 5): a bookkeeping firm receives supplier
+  Invoice Inbox API (Day 5 of 5, case complete): a bookkeeping firm receives supplier
   invoices. POST /upload-slots validates invoice metadata, records the
   invoice in DynamoDB with a duplicate guard, and returns a short-lived
   presigned PUT so the file goes straight to a private S3 bucket.
@@ -16,6 +16,9 @@ Description: >
   extraction worker, which reads the fields off the file with Textract
   AnalyzeExpense and reconciles them against the declared metadata —
   matched or needs-review, still in processing for a human to approve.
+  Day 5 adds operations: CloudWatch alarms and a dashboard, an S3
+  lifecycle rule for noncurrent versions, and a retention policy that
+  never auto-deletes approved invoices. Not deployed.
 
 Parameters:
   InboxSecret:
@@ -25,6 +28,16 @@ Parameters:
     Description: >
       Shared secret callers send as the x-inbox-secret header (HTTP APIs do
       not support API keys). Passed at deploy time, never committed.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional email subscribed to the alarm topic. Leave empty to
+      create the topic with no subscriber (alarms still show in the
+      console and on the dashboard).
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
 
 Globals:
   Function:
@@ -49,6 +62,20 @@ Resources:
               SSEAlgorithm: AES256
       VersioningConfiguration:
         Status: Enabled
+      # Day 5 retention: current versions are financial records and are
+      # never expired by lifecycle. Only superseded versions (a stray
+      # re-PUT under the same key) age out, and abandoned multipart
+      # uploads are aborted so they cannot bill quietly.
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-noncurrent-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 90
+          - Id: abort-incomplete-multipart
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
 
   InvoicesTable:
     Type: AWS::DynamoDB::Table
@@ -280,6 +307,175 @@ Resources:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-invoice-extraction-worker'
       RetentionInDays: 14
 
+  # Day 5 operations. Six alarms, one per failure a human must hear
+  # about; everything else is on the dashboard. All alarms notify the
+  # same SNS topic, and treat missing data as not breaching: at this
+  # volume, silence usually means no invoices, not a broken metric.
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-invoice-inbox-alarms'
+
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # A dead-lettered extraction job means an invoice sits in processing
+  # with no verdict. One message is enough to wake someone.
+  ExtractionDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-extraction-dlq-not-empty'
+      AlarmDescription: >-
+        An extraction job dead-lettered; an invoice is stuck in
+        processing with no verdict. See OPERATIONS.md.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ExtractionDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  # Jobs waiting too long in the main queue: the worker is down or
+  # Textract is failing slowly. 15 minutes of oldest-message age.
+  ExtractionQueueAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-extraction-queue-age'
+      AlarmDescription: >-
+        Oldest extraction job has waited over 15 minutes; check the
+        worker function errors and Textract availability.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ExtractionQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 900
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  HttpFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-http-function-errors'
+      AlarmDescription: The HTTP function is erroring; intake or reads are failing.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref InvoiceInboxFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  ProcessorErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-processor-errors'
+      AlarmDescription: >-
+        Landed-file verification is erroring; uploaded invoices will
+        sit in received. S3 retries, then the event is lost.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref InvoiceFileProcessorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  WorkerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-worker-errors'
+      AlarmDescription: >-
+        The extraction worker is erroring; jobs retry and eventually
+        dead-letter (see the DLQ alarm).
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref InvoiceExtractionWorkerFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-api-5xx'
+      AlarmDescription: The HTTP API is returning 5xx to callers.
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref InvoiceApi
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  # One screen for the morning check: intake, queue health, errors.
+  # A dashboard is a fixed monthly cost (see the cost model in
+  # OPERATIONS.md); delete this resource to save it at low volume.
+  OperationsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${AWS::StackName}-invoice-inbox'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            { "type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": { "title": "API requests and 5xx", "region": "${AWS::Region}",
+                "metrics": [ [ "AWS/ApiGateway", "Count", "ApiId", "${InvoiceApi}" ],
+                             [ "AWS/ApiGateway", "5xx", "ApiId", "${InvoiceApi}" ] ] } },
+            { "type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": { "title": "Extraction queue and DLQ depth", "region": "${AWS::Region}",
+                "metrics": [ [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${ExtractionQueue.QueueName}" ],
+                             [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${ExtractionDeadLetterQueue.QueueName}" ] ] } },
+            { "type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
+              "properties": { "title": "Function errors", "region": "${AWS::Region}",
+                "metrics": [ [ "AWS/Lambda", "Errors", "FunctionName", "${InvoiceInboxFunction}" ],
+                             [ "AWS/Lambda", "Errors", "FunctionName", "${InvoiceFileProcessorFunction}" ],
+                             [ "AWS/Lambda", "Errors", "FunctionName", "${InvoiceExtractionWorkerFunction}" ] ] } },
+            { "type": "metric", "x": 12, "y": 6, "width": 12, "height": 6,
+              "properties": { "title": "Function duration (avg ms)", "region": "${AWS::Region}",
+                "metrics": [ [ "AWS/Lambda", "Duration", "FunctionName", "${InvoiceInboxFunction}" ],
+                             [ "AWS/Lambda", "Duration", "FunctionName", "${InvoiceFileProcessorFunction}" ],
+                             [ "AWS/Lambda", "Duration", "FunctionName", "${InvoiceExtractionWorkerFunction}" ] ] } }
+          ]
+        }
+
+
 Outputs:
   ApiUrl:
     Description: Base URL of the invoice inbox HTTP API
@@ -296,3 +492,6 @@ Outputs:
   ExtractionDeadLetterQueueUrl:
     Description: Dead-letter queue for extraction jobs that keep failing
     Value: !Ref ExtractionDeadLetterQueue
+  AlarmTopicArn:
+    Description: SNS topic every Day 5 alarm notifies
+    Value: !Ref AlarmTopic

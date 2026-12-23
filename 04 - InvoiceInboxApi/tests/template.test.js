@@ -81,3 +81,32 @@ test('Day 4 extraction: queue + DLQ, worker is the only Textract caller', () => 
   assert.doesNotMatch(template, /sqs:\*/);
   assert.doesNotMatch(template, /textract:\*/);
 });
+
+test('Day 5 alarms: DLQ, queue age, three functions, API 5xx, one topic', () => {
+  assert.equal(template.match(/Type: AWS::CloudWatch::Alarm/g).length, 6);
+  assert.match(template, /ExtractionDlqAlarm:/);
+  assert.match(template, /ApproximateNumberOfMessagesVisible/);
+  assert.match(template, /ApproximateAgeOfOldestMessage/);
+  assert.match(template, /Threshold: 900/);
+  assert.equal(template.match(/MetricName: Errors/g).length, 3);
+  assert.match(template, /MetricName: 5xx/);
+  assert.equal(template.match(/AlarmActions: \[!Ref AlarmTopic\]/g).length, 6);
+  assert.match(template, /Type: AWS::SNS::Topic/);
+  // Email subscription is conditional; no address is committed.
+  assert.match(template, /Condition: HasAlarmEmail/);
+  assert.doesNotMatch(template, /Endpoint: [^!]/);
+});
+
+test('Day 5 retention: lifecycle never expires current invoice files', () => {
+  assert.match(template, /NoncurrentVersionExpiration:\s*\n\s*NoncurrentDays: 90/);
+  assert.match(template, /AbortIncompleteMultipartUpload/);
+  assert.doesNotMatch(template, /^\s+Expiration:/m);
+  // Cleanup stays out of the functions: still no Scan/Delete anywhere.
+  assert.doesNotMatch(template, /dynamodb:Scan|dynamodb:DeleteItem|s3:DeleteObject/);
+});
+
+test('Day 5 dashboard covers API, queues and function errors', () => {
+  assert.match(template, /Type: AWS::CloudWatch::Dashboard/);
+  assert.match(template, /Extraction queue and DLQ depth/);
+  assert.match(template, /Function errors/);
+});
