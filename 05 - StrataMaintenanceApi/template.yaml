@@ -1,0 +1,129 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Strata Maintenance API (Day 1 of 5): residents lodge maintenance
+  requests for a strata building and the manager triages them.
+  POST /requests validates the request, derives urgency from the
+  category (water leak / electrical / lift are always urgent;
+  electrical and lift also raise a safety flag), and records it in
+  DynamoDB exactly once while it is open — the same unit, category and
+  title lodged again is a 409 naming the existing request.
+  GET /requests and GET /requests/{requestId} are the read side.
+  Not deployed.
+
+Parameters:
+  StrataSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: >
+      Shared secret callers send as the x-strata-secret header (HTTP
+      APIs do not support API keys). Passed at deploy time, never
+      committed. Day 2 replaces this with per-role credentials
+      (resident vs manager); Day 1 keeps one secret so the intake rules
+      can be built and tested first.
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Architectures:
+      - arm64
+    MemorySize: 256
+    Timeout: 10
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref RequestsTable
+        STRATA_SECRET: !Ref StrataSecret
+
+Resources:
+  RequestsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      # pk = BUILDING#<buildingId>
+      # sk = REQUEST#<requestId>  |  DUP#<fingerprint> (open-request guard)
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  RequestsApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      # A building's residents are a small, known population; tight
+      # throttling blunts abuse of the shared secret without touching
+      # legitimate use.
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogs.Arn
+        # No request body, no headers: resident names, emails and fault
+        # descriptions stay out of logs.
+        Format: >-
+          {"requestId":"$context.requestId","status":"$context.status",
+          "method":"$context.httpMethod","path":"$context.path",
+          "responseLatency":"$context.responseLatency"}
+
+  ApiAccessLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+
+  RequestsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: handler.handler
+      ReservedConcurrentExecutions: 10
+      Events:
+        CreateRequest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref RequestsApi
+            Method: POST
+            Path: /requests
+        ListRequests:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref RequestsApi
+            Method: GET
+            Path: /requests
+        GetRequest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref RequestsApi
+            Method: GET
+            Path: /requests/{requestId}
+      Policies:
+        # Least privilege: this function can only read and write its own
+        # table. No Scan, no DeleteItem (Day 2 adds DeleteItem scoped to
+        # this table when completing a request removes its guard), no
+        # access to any other resource.
+        - Statement:
+            - Sid: OwnTableOnly
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:TransactWriteItems
+              Resource: !GetAtt RequestsTable.Arn
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the HTTP API
+    Value: !Sub 'https://${RequestsApi}.execute-api.${AWS::Region}.amazonaws.com'
+  TableName:
+    Description: DynamoDB table holding requests and duplicate guards
+    Value: !Ref RequestsTable
