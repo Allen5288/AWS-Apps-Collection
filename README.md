@@ -158,6 +158,33 @@ The same supplier invoice arriving by email and through a portal is how small bu
 
 ---
 
+### 05 - Strata Maintenance API
+
+**Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon DynamoDB
+**Architecture**: Residents lodge maintenance requests for a strata building; Lambda validates each one, derives urgency from the category, and records it in DynamoDB exactly once while it is open, so the manager triages one trustworthy queue
+
+The expensive strata failures are quiet ones: a burst pipe filed as "low" because the resident was being polite, the same leak lodged three times and sent to three plumbers, a safety fault buried under cleaning requests. This case builds the intake so those cannot happen quietly. **Day 1 of 5 — intake and read side, not deployed.**
+
+**Key Features**:
+
+- Create / list / get requests (Day 1): `POST /requests`, `GET /requests?buildingId=` (triage-sorted, opaque cursor pagination), `GET /requests/{requestId}`; another building's id answers the same `404` as an unknown id
+- Category sets an urgency floor: `water-leak`, `electrical` and `lift` are always `urgent` whatever the resident selects, with `requestedUrgency` and `raisedByCategory` kept on the record; `electrical` and `lift` also raise a `safetyFlag` (someone could be hurt now, not just property damage)
+- Duplicate open requests are a `409`: fingerprint of building + unit + category + normalised title, record and guard written in one conditional DynamoDB transaction, and the `409` names the existing request
+- Triage order: safety first, then urgency, then oldest first; validation reports every field error at once and unknown fields are dropped
+- Least-privilege function policy (own table only, no Scan/Delete), shared-secret header auth as a `NoEcho` parameter, API throttling, 14-day access logs with no request body
+- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (27 tests)
+- Planned: Day 2 status workflow + per-role credentials, Day 3 photo upload slots, Day 4 notifications/alarms, Day 5 operations/cost/close
+
+**AWS Services Used**:
+
+- API Gateway (HTTP API)
+- AWS Lambda (Compute)
+- Amazon DynamoDB (Maintenance requests + duplicate guards)
+
+[📖 View Project Details](./05%20-%20StrataMaintenanceApi/README.md)
+
+---
+
 ## 🚀 Getting Started
 
 Each project contains its own detailed README with specific setup instructions. Generally, you'll need:
@@ -183,7 +210,7 @@ This collection demonstrates the following AWS services:
 | Service | Purpose | Projects |
 |---------|---------|----------|
 | AWS Lambda | Serverless compute | All projects |
-| Amazon DynamoDB | NoSQL database | 00 - Async User Register API, 03 - Order Webhook API, 04 - Invoice Inbox API |
+| Amazon DynamoDB | NoSQL database | 00 - Async User Register API, 03 - Order Webhook API, 04 - Invoice Inbox API, 05 - Strata Maintenance API |
 | Amazon SNS | Pub/Sub messaging | 00 - Async User Register API |
 | Amazon SQS | Message queuing | 00 - Async User Register API, 03 - Order Webhook API |
 | API Gateway | HTTP/WebSocket APIs | All projects |
