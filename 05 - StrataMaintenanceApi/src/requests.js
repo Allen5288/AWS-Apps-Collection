@@ -1,6 +1,6 @@
 'use strict';
 
-// Day 1: pure maintenance-request logic. Nothing here calls AWS, so the
+// Days 1-2: pure maintenance-request logic. Nothing here calls AWS, so the
 // rules that matter to a strata manager — what counts as urgent, what
 // counts as a duplicate, what a valid request looks like — are tested
 // offline with node --test. src/handler.js is the only AWS-aware file.
@@ -39,12 +39,36 @@ const SAFETY_CATEGORIES = new Set(['electrical', 'lift']);
 const URGENCIES = ['low', 'normal', 'high', 'urgent'];
 const URGENCY_RANK = { low: 0, normal: 1, high: 2, urgent: 3 };
 
-// Day 1 only creates requests, so every request starts here. The full
-// workflow (triaged -> scheduled -> in-progress -> completed, plus
-// cancelled) arrives on Day 2; "open" means not completed/cancelled,
-// which is what the duplicate guard keys off.
 const INITIAL_STATUS = 'lodged';
 const OPEN_STATUSES = ['lodged', 'triaged', 'scheduled', 'in-progress'];
+const TERMINAL_STATUSES = ['completed', 'cancelled'];
+const STATUSES = [...OPEN_STATUSES, ...TERMINAL_STATUSES];
+
+// Day 2 status workflow. Forward only, one step at a time, so a job
+// cannot jump from "lodged" to "completed" without anyone triaging or
+// scheduling it, and a completed/cancelled job cannot be quietly
+// reopened (lodge a new request instead — closing removes the duplicate
+// guard, so that works). Two deliberate exceptions: any open request can
+// be cancelled (resident fixed it, lodged by mistake, duplicate of a job
+// under a different title), and in-progress can go back to scheduled
+// when a tradie needs parts and a return visit. "Open" means not
+// completed/cancelled, which is what the duplicate guard keys off.
+const TRANSITIONS = {
+  lodged: ['triaged', 'cancelled'],
+  triaged: ['scheduled', 'cancelled'],
+  scheduled: ['in-progress', 'cancelled'],
+  'in-progress': ['scheduled', 'completed', 'cancelled'],
+  completed: [],
+  cancelled: [],
+};
+
+function allowedTransitions(status) {
+  return [...(TRANSITIONS[status] || [])];
+}
+
+function isTerminal(status) {
+  return TERMINAL_STATUSES.includes(status);
+}
 
 const LIMITS = {
   buildingId: 64,
@@ -53,6 +77,8 @@ const LIMITS = {
   title: 120,
   description: 2000,
   location: 120,
+  note: 500,
+  assignedTo: 80,
 };
 
 function isPlainObject(value) {
@@ -243,6 +269,183 @@ function validateCreateRequest(body) {
   return { errors, value };
 }
 
+// Validate a status-transition payload against the request's current
+// status. Returns { errors, conflict, value }:
+//   errors   — field problems (400): unknown status, missing note where
+//              one is required, a schedule time in the past, ...
+//   conflict — the payload is well-formed but the move is not allowed
+//              from the current status, or the caller's expectedStatus /
+//              expectedUpdatedAt is stale (409, with allowedTransitions
+//              so the manager UI can offer the right buttons)
+//   value    — normalised { toStatus, note?, scheduledFor?, assignedTo? }
+// Rules per move: scheduling needs a future scheduledFor (a job booked
+// for yesterday is a data-entry slip, not a plan); completing and
+// cancelling need a note, because "closed, no reason recorded" is how
+// residents end up re-lodging and managers end up re-arguing.
+function validateTransition(current, body, nowIso) {
+  const errors = [];
+  if (!isPlainObject(body)) {
+    return {
+      errors: [{ field: 'body', message: 'request body must be a JSON object' }],
+      conflict: null,
+      value: null,
+    };
+  }
+
+  const toStatus = cleanString(body.status).toLowerCase();
+  if (!STATUSES.includes(toStatus)) {
+    errors.push({
+      field: 'status',
+      message: `status must be one of: ${STATUSES.join(', ')}`,
+    });
+  }
+
+  const note = cleanString(body.note);
+  if (note.length > LIMITS.note) {
+    errors.push({
+      field: 'note',
+      message: `note must be at most ${LIMITS.note} characters`,
+    });
+  } else if (
+    (toStatus === 'completed' || toStatus === 'cancelled') &&
+    note.length < 5
+  ) {
+    errors.push({
+      field: 'note',
+      message: `note is required when marking ${toStatus} — what was done, or why it is not being done`,
+    });
+  }
+
+  const assignedTo = cleanString(body.assignedTo);
+  if (assignedTo.length > LIMITS.assignedTo) {
+    errors.push({
+      field: 'assignedTo',
+      message: `assignedTo must be at most ${LIMITS.assignedTo} characters`,
+    });
+  } else if (
+    assignedTo &&
+    !['triaged', 'scheduled', 'in-progress'].includes(toStatus)
+  ) {
+    errors.push({
+      field: 'assignedTo',
+      message: 'assignedTo only applies when triaging, scheduling or starting work',
+    });
+  }
+
+  let scheduledFor = '';
+  if (body.scheduledFor !== undefined) {
+    scheduledFor = cleanString(body.scheduledFor);
+    const when = Date.parse(scheduledFor);
+    if (!scheduledFor || Number.isNaN(when)) {
+      errors.push({
+        field: 'scheduledFor',
+        message: 'scheduledFor must be an ISO 8601 date-time',
+      });
+    } else if (nowIso && when <= Date.parse(nowIso)) {
+      errors.push({
+        field: 'scheduledFor',
+        message: 'scheduledFor must be in the future',
+      });
+    } else {
+      scheduledFor = new Date(when).toISOString();
+    }
+    if (toStatus !== 'scheduled') {
+      errors.push({
+        field: 'scheduledFor',
+        message: 'scheduledFor only applies when scheduling',
+      });
+    }
+  } else if (toStatus === 'scheduled') {
+    errors.push({
+      field: 'scheduledFor',
+      message: 'scheduledFor is required when scheduling',
+    });
+  }
+
+  if (errors.length > 0) return { errors, conflict: null, value: null };
+
+  // Stale-view guard: a manager acting on an old screen says what they
+  // saw; if the request has moved since, that is a conflict to refresh
+  // from, not a move to apply blindly. The store repeats this check
+  // conditionally at write time, so two managers racing still resolve
+  // to one winner.
+  const expectedStatus = cleanString(body.expectedStatus).toLowerCase();
+  const expectedUpdatedAt = cleanString(body.expectedUpdatedAt);
+  if (
+    (expectedStatus && expectedStatus !== current.status) ||
+    (expectedUpdatedAt && expectedUpdatedAt !== current.updatedAt)
+  ) {
+    return {
+      errors: [],
+      conflict: {
+        message: 'request has changed since it was read; refresh and retry',
+        currentStatus: current.status,
+        allowedTransitions: allowedTransitions(current.status),
+      },
+      value: null,
+    };
+  }
+
+  if (!allowedTransitions(current.status).includes(toStatus)) {
+    return {
+      errors: [],
+      conflict: {
+        message: `cannot move a ${current.status} request to ${toStatus}`,
+        currentStatus: current.status,
+        allowedTransitions: allowedTransitions(current.status),
+      },
+      value: null,
+    };
+  }
+
+  const value = { toStatus };
+  if (note) value.note = note;
+  if (assignedTo) value.assignedTo = assignedTo;
+  if (scheduledFor) value.scheduledFor = scheduledFor;
+  return { errors, conflict: null, value };
+}
+
+// History is append-only and stored as a JSON string on the item
+// (historyJson), so the flat string/boolean marshalling in handler.js
+// needs no new types and the whole audit trail moves atomically with
+// the status change that produced it. A building's request history is
+// short; if it ever outgrows one item, entries become their own items.
+function parseHistory(item) {
+  if (!item || !item.historyJson) return [];
+  try {
+    const parsed = JSON.parse(item.historyJson);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function initialHistory(at, byRole) {
+  return JSON.stringify([{ to: INITIAL_STATUS, at, by: byRole }]);
+}
+
+// Pure transition: returns the updated item, leaving the input alone.
+// The handler hands this to the store, which writes it conditionally on
+// the status/updatedAt it was derived from.
+function applyTransition(item, value, at, byRole) {
+  const entry = { from: item.status, to: value.toStatus, at, by: byRole };
+  if (value.note) entry.note = value.note;
+  if (value.assignedTo) entry.assignedTo = value.assignedTo;
+  if (value.scheduledFor) entry.scheduledFor = value.scheduledFor;
+
+  const updated = {
+    ...item,
+    status: value.toStatus,
+    updatedAt: at,
+    historyJson: JSON.stringify([...parseHistory(item), entry]),
+  };
+  if (value.assignedTo) updated.assignedTo = value.assignedTo;
+  if (value.scheduledFor) updated.scheduledFor = value.scheduledFor;
+  if (value.toStatus === 'completed') updated.completedAt = at;
+  if (value.toStatus === 'cancelled') updated.cancelledAt = at;
+  return updated;
+}
+
 // Shape returned to callers. The fingerprint and DynamoDB keys stay
 // internal; everything else the manager needs for triage is here.
 function toPublicRequest(item) {
@@ -265,6 +468,12 @@ function toPublicRequest(item) {
   if (item.residentName) out.residentName = item.residentName;
   if (item.contactEmail) out.contactEmail = item.contactEmail;
   if (item.location) out.location = item.location;
+  if (item.assignedTo) out.assignedTo = item.assignedTo;
+  if (item.scheduledFor) out.scheduledFor = item.scheduledFor;
+  if (item.completedAt) out.completedAt = item.completedAt;
+  if (item.cancelledAt) out.cancelledAt = item.cancelledAt;
+  out.history = parseHistory(item);
+  out.allowedTransitions = allowedTransitions(item.status);
   return out;
 }
 
@@ -288,11 +497,20 @@ module.exports = {
   URGENCIES,
   INITIAL_STATUS,
   OPEN_STATUSES,
+  TERMINAL_STATUSES,
+  STATUSES,
+  TRANSITIONS,
   LIMITS,
   deriveUrgency,
   fingerprintFor,
   normaliseForFingerprint,
   validateCreateRequest,
+  allowedTransitions,
+  isTerminal,
+  validateTransition,
+  parseHistory,
+  initialHistory,
+  applyTransition,
   toPublicRequest,
   compareForTriage,
 };

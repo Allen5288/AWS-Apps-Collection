@@ -163,7 +163,7 @@ The same supplier invoice arriving by email and through a portal is how small bu
 **Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon DynamoDB
 **Architecture**: Residents lodge maintenance requests for a strata building; Lambda validates each one, derives urgency from the category, and records it in DynamoDB exactly once while it is open, so the manager triages one trustworthy queue
 
-The expensive strata failures are quiet ones: a burst pipe filed as "low" because the resident was being polite, the same leak lodged three times and sent to three plumbers, a safety fault buried under cleaning requests. This case builds the intake so those cannot happen quietly. **Day 1 of 5 — intake and read side, not deployed.**
+The expensive strata failures are quiet ones: a burst pipe filed as "low" because the resident was being polite, the same leak lodged three times and sent to three plumbers, a safety fault buried under cleaning requests. This case builds the intake so those cannot happen quietly. **Day 2 of 5 — intake, read side and status workflow, not deployed.**
 
 **Key Features**:
 
@@ -171,6 +171,8 @@ The expensive strata failures are quiet ones: a burst pipe filed as "low" becaus
 - Category sets an urgency floor: `water-leak`, `electrical` and `lift` are always `urgent` whatever the resident selects, with `requestedUrgency` and `raisedByCategory` kept on the record; `electrical` and `lift` also raise a `safetyFlag` (someone could be hurt now, not just property damage)
 - Duplicate open requests are a `409`: fingerprint of building + unit + category + normalised title, record and guard written in one conditional DynamoDB transaction, and the `409` names the existing request
 - Triage order: safety first, then urgency, then oldest first; validation reports every field error at once and unknown fields are dropped
+- Status workflow (Day 2): `PATCH /requests/{id}/status` (manager credential only; resident credential gets `403`) moves `lodged -> triaged -> scheduled -> in-progress -> completed` or `cancelled`, one guarded step at a time — illegal moves and stale views are `409` with `allowedTransitions`, scheduling needs a future time, closing needs a note, and every move appends to the request history
+- Conditional updates stop two managers overwriting each other; completing/cancelling deletes the duplicate guard in the same transaction, so a recurring fault can be lodged again
 - Least-privilege function policy (own table only, no Scan/Delete), shared-secret header auth as a `NoEcho` parameter, API throttling, 14-day access logs with no request body
 - No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (27 tests)
 - Planned: Day 2 status workflow + per-role credentials, Day 3 photo upload slots, Day 4 notifications/alarms, Day 5 operations/cost/close

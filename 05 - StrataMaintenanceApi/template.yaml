@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Strata Maintenance API (Day 1 of 5): residents lodge maintenance
+  Strata Maintenance API (Day 2 of 5): residents lodge maintenance
   requests for a strata building and the manager triages them.
   POST /requests validates the request, derives urgency from the
   category (water leak / electrical / lift are always urgent;
@@ -9,6 +9,10 @@ Description: >
   DynamoDB exactly once while it is open — the same unit, category and
   title lodged again is a 409 naming the existing request.
   GET /requests and GET /requests/{requestId} are the read side.
+  PATCH /requests/{requestId}/status (manager credential only) moves a
+  request lodged -> triaged -> scheduled -> in-progress -> completed,
+  or cancelled, with conditional updates and append-only history;
+  closing removes the duplicate guard in the same transaction.
   Not deployed.
 
 Parameters:
@@ -17,11 +21,17 @@ Parameters:
     NoEcho: true
     MinLength: 16
     Description: >
-      Shared secret callers send as the x-strata-secret header (HTTP
-      APIs do not support API keys). Passed at deploy time, never
-      committed. Day 2 replaces this with per-role credentials
-      (resident vs manager); Day 1 keeps one secret so the intake rules
-      can be built and tested first.
+      Resident secret callers send as the x-strata-secret header (HTTP
+      APIs do not support API keys): lodge and read requests. Passed at
+      deploy time, never committed. Must differ from ManagerSecret.
+  ManagerSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: >
+      Manager secret, also sent as x-strata-secret: everything the
+      resident secret can do, plus PATCH status transitions. Passed at
+      deploy time, never committed.
 
 Globals:
   Function:
@@ -34,6 +44,7 @@ Globals:
       Variables:
         TABLE_NAME: !Ref RequestsTable
         STRATA_SECRET: !Ref StrataSecret
+        MANAGER_SECRET: !Ref ManagerSecret
 
 Resources:
   RequestsTable:
@@ -61,7 +72,7 @@ Resources:
     Type: AWS::Serverless::HttpApi
     Properties:
       # A building's residents are a small, known population; tight
-      # throttling blunts abuse of the shared secret without touching
+      # throttling blunts abuse of the role secrets without touching
       # legitimate use.
       DefaultRouteSettings:
         ThrottlingBurstLimit: 20
@@ -105,11 +116,17 @@ Resources:
             ApiId: !Ref RequestsApi
             Method: GET
             Path: /requests/{requestId}
+        TransitionRequest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref RequestsApi
+            Method: PATCH
+            Path: /requests/{requestId}/status
       Policies:
         # Least privilege: this function can only read and write its own
-        # table. No Scan, no DeleteItem (Day 2 adds DeleteItem scoped to
-        # this table when completing a request removes its guard), no
-        # access to any other resource.
+        # table. No Scan, no access to any other resource. UpdateItem
+        # and DeleteItem arrived on Day 2 for conditional status
+        # transitions and duplicate-guard removal on close.
         - Statement:
             - Sid: OwnTableOnly
               Effect: Allow
@@ -117,6 +134,8 @@ Resources:
                 - dynamodb:PutItem
                 - dynamodb:GetItem
                 - dynamodb:Query
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
                 - dynamodb:TransactWriteItems
               Resource: !GetAtt RequestsTable.Arn
 

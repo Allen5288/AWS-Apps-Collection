@@ -23,6 +23,25 @@ function fakeStore() {
     async getRequest(buildingId, requestId) {
       return byId.get(`${buildingId}|${requestId}`) || null;
     },
+    // Same contract as the DynamoDB store: the conditional write only
+    // lands from the expected status/updatedAt, and closing removes
+    // the duplicate guard.
+    async transitionRequest(updated, { expectedStatus, expectedUpdatedAt, removeGuard }) {
+      const key = `${updated.buildingId}|${updated.requestId}`;
+      const current = byId.get(key);
+      if (
+        !current ||
+        current.status !== expectedStatus ||
+        current.updatedAt !== expectedUpdatedAt
+      ) {
+        return { updated: false, currentStatus: current ? current.status : null };
+      }
+      byId.set(key, updated);
+      if (removeGuard) {
+        guards.delete(`${updated.buildingId}|${updated.fingerprint}`);
+      }
+      return { updated: true };
+    },
     async listRequests(buildingId, { limit, cursorKey }) {
       const all = [...byId.values()].filter(
         (i) => i.buildingId === buildingId,
@@ -49,12 +68,14 @@ function makeHandler(store = fakeStore()) {
   return createHandler({
     store,
     secret: 'test-secret-value',
+    managerSecret: 'manager-secret-value',
     now: () => '2026-12-25T00:00:00.000Z',
     newId: () => `req-${++seq}`,
   });
 }
 
-function event(method, path, { body, query, secret = 'test-secret-value' } = {}) {
+function event(method, path, { body, query, secret = 'test-secret-value', manager = false } = {}) {
+  if (manager) secret = 'manager-secret-value';
   return {
     requestContext: { http: { method } },
     rawPath: path,
@@ -226,4 +247,146 @@ test('unknown route is 404', async () => {
   const handler = makeHandler();
   const res = await handler(event('DELETE', '/requests/req-1'));
   assert.equal(res.statusCode, 404);
+});
+
+async function lodged(handler) {
+  await handler(event('POST', '/requests', { body: leak }));
+  return 'req-1';
+}
+
+function patch(handler, id, body, opts = {}) {
+  return handler(event('PATCH', `/requests/${id}/status`, {
+    body,
+    query: { buildingId: 'harbour-view' },
+    manager: true,
+    ...opts,
+  }));
+}
+
+test('resident credential cannot change status; manager can triage', async () => {
+  const handler = makeHandler();
+  const id = await lodged(handler);
+  const denied = await patch(handler, id, { status: 'triaged' }, { manager: false });
+  assert.equal(denied.statusCode, 403);
+
+  const res = await patch(handler, id, {
+    status: 'triaged',
+    assignedTo: 'Harbour Plumbing',
+    note: 'Plumber to attend, isolate water first',
+  });
+  assert.equal(res.statusCode, 200);
+  const { request } = JSON.parse(res.body);
+  assert.equal(request.status, 'triaged');
+  assert.equal(request.assignedTo, 'Harbour Plumbing');
+  assert.deepEqual(request.allowedTransitions, ['scheduled', 'cancelled']);
+  assert.equal(request.history.length, 2);
+  assert.equal(request.history[0].to, 'lodged');
+  assert.equal(request.history[1].from, 'lodged');
+  assert.equal(request.history[1].by, 'manager');
+});
+
+test('skipping steps and reopening a closed request are 409', async () => {
+  const handler = makeHandler();
+  const id = await lodged(handler);
+  const skip = await patch(handler, id, {
+    status: 'completed',
+    note: 'All fixed already',
+  });
+  assert.equal(skip.statusCode, 409);
+  assert.deepEqual(JSON.parse(skip.body).allowedTransitions, ['triaged', 'cancelled']);
+
+  await patch(handler, id, { status: 'cancelled', note: 'Resident fixed it' });
+  const reopen = await patch(handler, id, { status: 'triaged' });
+  assert.equal(reopen.statusCode, 409);
+  assert.deepEqual(JSON.parse(reopen.body).allowedTransitions, []);
+});
+
+test('scheduling needs a future time; closing needs a note', async () => {
+  const handler = makeHandler();
+  const id = await lodged(handler);
+  await patch(handler, id, { status: 'triaged' });
+
+  const noTime = await patch(handler, id, { status: 'scheduled' });
+  assert.equal(noTime.statusCode, 400);
+  const past = await patch(handler, id, {
+    status: 'scheduled',
+    scheduledFor: '2026-12-24T09:00:00.000Z',
+  });
+  assert.equal(past.statusCode, 400);
+
+  const ok = await patch(handler, id, {
+    status: 'scheduled',
+    scheduledFor: '2026-12-27T09:00:00+11:00',
+  });
+  assert.equal(ok.statusCode, 200);
+  assert.equal(JSON.parse(ok.body).request.scheduledFor, '2026-12-26T22:00:00.000Z');
+
+  await patch(handler, id, { status: 'in-progress' });
+  const noNote = await patch(handler, id, { status: 'completed' });
+  assert.equal(noNote.statusCode, 400);
+});
+
+test('full workflow completes, removes the guard, same fault can re-lodge', async () => {
+  const handler = makeHandler();
+  const id = await lodged(handler);
+  await patch(handler, id, { status: 'triaged' });
+  await patch(handler, id, {
+    status: 'scheduled',
+    scheduledFor: '2026-12-27T09:00:00.000Z',
+  });
+  await patch(handler, id, { status: 'in-progress' });
+  // Return visit: parts needed, back to scheduled, then finish.
+  const revisit = await patch(handler, id, {
+    status: 'scheduled',
+    scheduledFor: '2026-12-28T09:00:00.000Z',
+    note: 'Waiting on a replacement valve',
+  });
+  assert.equal(revisit.statusCode, 200);
+  await patch(handler, id, { status: 'in-progress' });
+  const done = await patch(handler, id, {
+    status: 'completed',
+    note: 'Replaced valve, tested, no further leak',
+  });
+  assert.equal(done.statusCode, 200);
+  const { request } = JSON.parse(done.body);
+  assert.equal(request.status, 'completed');
+  assert.ok(request.completedAt);
+  assert.equal(request.history.length, 7);
+
+  const again = await handler(event('POST', '/requests', { body: leak }));
+  assert.equal(again.statusCode, 201);
+  assert.equal(JSON.parse(again.body).request.requestId, 'req-2');
+});
+
+test('cancelling also re-opens the fingerprint', async () => {
+  const handler = makeHandler();
+  const id = await lodged(handler);
+  await patch(handler, id, { status: 'cancelled', note: 'Lodged twice by phone too' });
+  const again = await handler(event('POST', '/requests', { body: leak }));
+  assert.equal(again.statusCode, 201);
+});
+
+test('stale expectedStatus is a 409, unknown or cross-building id is 404', async () => {
+  const handler = makeHandler();
+  const id = await lodged(handler);
+  await patch(handler, id, { status: 'triaged' });
+  const stale = await patch(handler, id, {
+    status: 'scheduled',
+    scheduledFor: '2026-12-27T09:00:00.000Z',
+    expectedStatus: 'lodged',
+  });
+  assert.equal(stale.statusCode, 409);
+  assert.equal(JSON.parse(stale.body).currentStatus, 'triaged');
+
+  const cross = await handler(event('PATCH', `/requests/${id}/status`, {
+    body: { status: 'cancelled', note: 'Wrong building' },
+    query: { buildingId: 'other-tower' },
+    manager: true,
+  }));
+  assert.equal(cross.statusCode, 404);
+  const noBuilding = await handler(event('PATCH', `/requests/${id}/status`, {
+    body: { status: 'cancelled', note: 'No building' },
+    manager: true,
+  }));
+  assert.equal(noBuilding.statusCode, 400);
 });
