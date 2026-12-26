@@ -42,6 +42,16 @@ function fakeStore() {
       }
       return { updated: true };
     },
+    // Same contract as the DynamoDB store: conditional on updatedAt.
+    async updatePhotos(updated, { expectedUpdatedAt }) {
+      const key = `${updated.buildingId}|${updated.requestId}`;
+      const current = byId.get(key);
+      if (!current || current.updatedAt !== expectedUpdatedAt) {
+        return { updated: false };
+      }
+      byId.set(key, updated);
+      return { updated: true };
+    },
     async listRequests(buildingId, { limit, cursorKey }) {
       const all = [...byId.values()].filter(
         (i) => i.buildingId === buildingId,
@@ -62,11 +72,44 @@ function fakeStore() {
   };
 }
 
+// In-memory photo store: presign returns a recognisable fake URL and
+// records the key; tests "land" an object by putting it in `landed`.
+function fakePhotoStore() {
+  const landed = new Map();
+  const removed = [];
+  return {
+    landed,
+    removed,
+    async presignPut({ key, contentType }) {
+      return {
+        url: `https://photos.example.test/${key}?sig=fake`,
+        method: 'PUT',
+        headers: { 'content-type': contentType },
+      };
+    },
+    async presignGet({ key }) {
+      return {
+        url: `https://photos.example.test/${key}?sig=fake-get`,
+        method: 'GET',
+        headers: {},
+      };
+    },
+    async head(key) {
+      return landed.get(key) || null;
+    },
+    async remove(key) {
+      removed.push(key);
+      landed.delete(key);
+    },
+  };
+}
+
 let seq = 0;
-function makeHandler(store = fakeStore()) {
+function makeHandler(store = fakeStore(), photoStore = fakePhotoStore()) {
   seq = 0;
   return createHandler({
     store,
+    photoStore,
     secret: 'test-secret-value',
     managerSecret: 'manager-secret-value',
     now: () => '2026-12-25T00:00:00.000Z',
@@ -389,4 +432,168 @@ test('stale expectedStatus is a 409, unknown or cross-building id is 404', async
     manager: true,
   }));
   assert.equal(noBuilding.statusCode, 400);
+});
+
+// --- Day 3: photo slots ---
+
+function makePhotoHandler() {
+  const photoStore = fakePhotoStore();
+  const handler = makeHandler(fakeStore(), photoStore);
+  return { handler, photoStore };
+}
+
+async function lodge(handler) {
+  const res = await handler(event('POST', '/requests', { body: leak }));
+  assert.equal(res.statusCode, 201);
+  return JSON.parse(res.body).request;
+}
+
+async function slot(handler, requestId, body = { contentType: 'image/jpeg', sizeBytes: 1000 }) {
+  return handler(
+    event('POST', `/requests/${requestId}/photo-slots`, {
+      body,
+      query: { buildingId: 'harbour-view' },
+    }),
+  );
+}
+
+test('photo slot returns a presigned PUT for a server-chosen key', async () => {
+  const { handler } = makePhotoHandler();
+  const request = await lodge(handler);
+  const res = await slot(handler, request.requestId);
+  assert.equal(res.statusCode, 201);
+  const body = JSON.parse(res.body);
+  assert.equal(body.photo.status, 'pending');
+  assert.equal(body.upload.method, 'PUT');
+  assert.match(
+    body.upload.url,
+    /buildings\/harbour-view\/requests\/req-1\/req-2\.jpg/,
+  );
+  assert.equal(body.upload.headers['content-type'], 'image/jpeg');
+  // Pending photos are not shown on the request.
+  const got = await handler(
+    event('GET', `/requests/${request.requestId}`, {
+      query: { buildingId: 'harbour-view' },
+    }),
+  );
+  assert.deepEqual(JSON.parse(got.body).request.photos, []);
+});
+
+test('photo slot validates type/size and 404s unknown requests', async () => {
+  const { handler } = makePhotoHandler();
+  const request = await lodge(handler);
+  const bad = await slot(handler, request.requestId, {
+    contentType: 'application/pdf',
+    sizeBytes: 1000,
+  });
+  assert.equal(bad.statusCode, 400);
+  const missing = await slot(handler, 'no-such-id');
+  assert.equal(missing.statusCode, 404);
+});
+
+test('confirm before the upload lands is a retryable 409', async () => {
+  const { handler } = makePhotoHandler();
+  const request = await lodge(handler);
+  const { photo } = JSON.parse((await slot(handler, request.requestId)).body);
+  const res = await handler(
+    event('POST', `/requests/${request.requestId}/photos/${photo.photoId}/confirm`, {
+      query: { buildingId: 'harbour-view' },
+    }),
+  );
+  assert.equal(res.statusCode, 409);
+  assert.equal(JSON.parse(res.body).status, 'pending');
+});
+
+test('confirm verifies the landed object, then the photo is shown', async () => {
+  const { handler, photoStore } = makePhotoHandler();
+  const request = await lodge(handler);
+  const slotBody = JSON.parse((await slot(handler, request.requestId)).body);
+  const key = 'buildings/harbour-view/requests/req-1/req-2.jpg';
+  photoStore.landed.set(key, { sizeBytes: 1000, contentType: 'image/jpeg' });
+  const confirm = () =>
+    handler(
+      event(
+        'POST',
+        `/requests/${request.requestId}/photos/${slotBody.photo.photoId}/confirm`,
+        { query: { buildingId: 'harbour-view' } },
+      ),
+    );
+  const res = await confirm();
+  assert.equal(res.statusCode, 200);
+  const photos = JSON.parse(res.body).request.photos;
+  assert.equal(photos.length, 1);
+  assert.equal(photos[0].photoId, slotBody.photo.photoId);
+  assert.equal(photos[0].key, undefined);
+  // Idempotent: confirming again is still 200.
+  assert.equal((await confirm()).statusCode, 200);
+});
+
+test('mismatched landed object is 422, removed, and never shown', async () => {
+  const { handler, photoStore } = makePhotoHandler();
+  const request = await lodge(handler);
+  const slotBody = JSON.parse((await slot(handler, request.requestId)).body);
+  const key = 'buildings/harbour-view/requests/req-1/req-2.jpg';
+  photoStore.landed.set(key, { sizeBytes: 999999, contentType: 'image/jpeg' });
+  const res = await handler(
+    event(
+      'POST',
+      `/requests/${request.requestId}/photos/${slotBody.photo.photoId}/confirm`,
+      { query: { buildingId: 'harbour-view' } },
+    ),
+  );
+  assert.equal(res.statusCode, 422);
+  assert.deepEqual(photoStore.removed, [key]);
+  const got = await handler(
+    event('GET', `/requests/${request.requestId}`, {
+      query: { buildingId: 'harbour-view' },
+    }),
+  );
+  assert.deepEqual(JSON.parse(got.body).request.photos, []);
+});
+
+test('download is manager-only and verified-only', async () => {
+  const { handler, photoStore } = makePhotoHandler();
+  const request = await lodge(handler);
+  const slotBody = JSON.parse((await slot(handler, request.requestId)).body);
+  const path = `/requests/${request.requestId}/photos/${slotBody.photo.photoId}/download`;
+  const query = { buildingId: 'harbour-view' };
+  // Pending: manager gets 409, resident gets 403.
+  assert.equal(
+    (await handler(event('GET', path, { query, manager: true }))).statusCode,
+    409,
+  );
+  assert.equal((await handler(event('GET', path, { query }))).statusCode, 403);
+  const key = 'buildings/harbour-view/requests/req-1/req-2.jpg';
+  photoStore.landed.set(key, { sizeBytes: 1000, contentType: 'image/jpeg' });
+  await handler(
+    event(
+      'POST',
+      `/requests/${request.requestId}/photos/${slotBody.photo.photoId}/confirm`,
+      { query },
+    ),
+  );
+  const res = await handler(event('GET', path, { query, manager: true }));
+  assert.equal(res.statusCode, 200);
+  assert.match(JSON.parse(res.body).download.url, /sig=fake-get/);
+});
+
+test('photos cannot be added to a closed request; cap is enforced', async () => {
+  const { handler } = makePhotoHandler();
+  const request = await lodge(handler);
+  for (let i = 0; i < 6; i += 1) {
+    assert.equal((await slot(handler, request.requestId)).statusCode, 201);
+  }
+  assert.equal((await slot(handler, request.requestId)).statusCode, 409);
+
+  const second = makePhotoHandler();
+  const req2 = await lodge(second.handler);
+  const cancel = await second.handler(
+    event('PATCH', `/requests/${req2.requestId}/status`, {
+      body: { status: 'cancelled', note: 'Resident fixed it themselves' },
+      query: { buildingId: 'harbour-view' },
+      manager: true,
+    }),
+  );
+  assert.equal(cancel.statusCode, 200);
+  assert.equal((await slot(second.handler, req2.requestId)).statusCode, 409);
 });

@@ -38,11 +38,28 @@ test('function policy is own-table only, no Scan; Update/Delete for Day 2', () =
   assert.doesNotMatch(template, /Resource: '\*'/);
 });
 
-test('all four routes are wired to the one function', () => {
+test('all seven routes are wired to the one function', () => {
   assert.match(template, /Method: POST\s*\n\s*Path: \/requests\b/);
   assert.match(template, /Method: GET\s*\n\s*Path: \/requests\b/);
   assert.match(template, /Path: \/requests\/\{requestId\}/);
   assert.match(template, /Method: PATCH\s*\n\s*Path: \/requests\/\{requestId\}\/status/);
+  assert.match(template, /Method: POST\s*\n\s*Path: \/requests\/\{requestId\}\/photo-slots/);
+  assert.match(template, /Path: \/requests\/\{requestId\}\/photos\/\{photoId\}\/confirm/);
+  assert.match(template, /Method: GET\s*\n\s*Path: \/requests\/\{requestId\}\/photos\/\{photoId\}\/download/);
+});
+
+test('photo bucket is private and the function is scoped to buildings/*', () => {
+  assert.match(template, /Type: AWS::S3::Bucket/);
+  assert.match(template, /BlockPublicAcls: true/);
+  assert.match(template, /BlockPublicPolicy: true/);
+  assert.match(template, /RestrictPublicBuckets: true/);
+  assert.match(template, /SSEAlgorithm: AES256/);
+  assert.match(template, /PHOTO_BUCKET: !Ref PhotoBucket/);
+  assert.match(template, /s3:PutObject/);
+  assert.match(template, /s3:GetObject/);
+  assert.match(template, /s3:DeleteObject/);
+  assert.match(template, /Resource: !Sub '\$\{PhotoBucket\.Arn\}\/buildings\/\*'/);
+  assert.doesNotMatch(template, /s3:ListBucket/);
 });
 
 test('access logs carry no body or headers; throttling is set', () => {
