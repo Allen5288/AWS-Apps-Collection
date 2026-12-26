@@ -1,7 +1,8 @@
 'use strict';
 
-// Days 1-2 HTTP handler: create / list / get requests, plus the
-// manager-only status workflow (Day 2).
+// Days 1-3 HTTP handler: create / list / get requests, the
+// manager-only status workflow (Day 2), and photo upload slots with
+// landed-file verification (Day 3).
 // All rules live in requests.js (pure, tested offline). This file owns
 // HTTP shape, the shared-secret check, and DynamoDB access behind a
 // small store interface so tests can inject an in-memory fake — the AWS
@@ -21,6 +22,18 @@ const {
   OPEN_STATUSES,
   STATUSES,
 } = require('./requests');
+const {
+  validatePhotoSlot,
+  photoKeyFor,
+  parsePhotos,
+  pruneExpiredPending,
+  countActivePhotos,
+  verifyLandedPhoto,
+  publicPhotos,
+  MAX_PHOTOS_PER_REQUEST,
+  UPLOAD_SLOT_SECONDS,
+  DOWNLOAD_SECONDS,
+} = require('./photos');
 
 function json(statusCode, payload) {
   return {
@@ -75,6 +88,16 @@ function decodeCursor(cursor) {
 //   transitionRequest(updated, { expectedStatus, expectedUpdatedAt,
 //     removeGuard }) -> { updated: true }
 //                    |  { updated: false, currentStatus }  (lost a race)
+//   updatePhotos(updated, { expectedUpdatedAt }) -> { updated: true }
+//                    |  { updated: false }  (lost a race)
+//
+// Photo store interface (real S3 implementation below, fake in tests):
+//   presignPut({ key, contentType, expiresInSeconds })
+//     -> { url, method: 'PUT', headers }
+//   presignGet({ key, contentType, fileName, expiresInSeconds })
+//     -> { url, method: 'GET', headers }
+//   head(key) -> { sizeBytes, contentType } | null
+//   remove(key) -> best-effort delete of a rejected upload
 //
 // Keys: pk = BUILDING#<buildingId>
 //       sk = REQUEST#<requestId>   the request itself
@@ -89,9 +112,16 @@ function decodeCursor(cursor) {
 // manager secret can move a request through the workflow. The resident
 // secret cannot be upgraded by guessing at routes — the role is decided
 // by which secret matched, before routing.
-function createHandler({ store, secret, managerSecret, now, newId }) {
+function createHandler({ store, photoStore, secret, managerSecret, now, newId }) {
   const clock = now || (() => new Date().toISOString());
   const makeId = newId || (() => crypto.randomUUID());
+
+  // Verified photos ride along on every request response; pending and
+  // rejected uploads are never shown (see photos.js).
+  const publicRequest = (item) => ({
+    ...toPublicRequest(item),
+    photos: publicPhotos(item),
+  });
 
   async function createRequest(event, role) {
     const body = parseBody(event);
@@ -119,7 +149,7 @@ function createHandler({ store, secret, managerSecret, now, newId }) {
         existingRequestId: result.existingRequestId,
       });
     }
-    return json(201, { request: toPublicRequest(item) });
+    return json(201, { request: publicRequest(item) });
   }
 
   async function listRequests(event) {
@@ -164,7 +194,7 @@ function createHandler({ store, secret, managerSecret, now, newId }) {
       .sort(compareForTriage);
 
     return json(200, {
-      requests: filtered.map(toPublicRequest),
+      requests: filtered.map(publicRequest),
       nextCursor: lastKey ? encodeCursor(lastKey) : null,
     });
   }
@@ -179,7 +209,7 @@ function createHandler({ store, secret, managerSecret, now, newId }) {
     // Another building's request id answers the same 404 as an unknown
     // id, so ids cannot be probed across buildings.
     if (!item) return json(404, { error: 'request not found' });
-    return json(200, { request: toPublicRequest(item) });
+    return json(200, { request: publicRequest(item) });
   }
 
   async function transitionRequest(event, requestId, role) {
@@ -225,7 +255,219 @@ function createHandler({ store, secret, managerSecret, now, newId }) {
         currentStatus: result.currentStatus,
       });
     }
-    return json(200, { request: toPublicRequest(updated) });
+    return json(200, { request: publicRequest(updated) });
+  }
+
+  function buildingIdFrom(event) {
+    const params = event.queryStringParameters || {};
+    return (params.buildingId || '').trim();
+  }
+
+  // Day 3, step 1: declare the photo, get a short-lived presigned PUT
+  // for one exact server-chosen key, upload straight to S3. The
+  // pending record is written before the URL is issued, so a URL in
+  // the wild always has a record the confirm step can check against;
+  // if presigning then fails, the pending entry simply expires.
+  async function createPhotoSlot(event, requestId, role) {
+    if (!photoStore) {
+      return json(503, { error: 'photo uploads are not configured' });
+    }
+    const buildingId = buildingIdFrom(event);
+    if (!buildingId) {
+      return json(400, { error: 'buildingId query parameter is required' });
+    }
+    const body = parseBody(event);
+    if (body === undefined) {
+      return json(400, { error: 'request body must be valid JSON' });
+    }
+    const { errors, value } = validatePhotoSlot(body);
+    if (errors.length > 0) {
+      return json(400, { error: 'validation failed', errors });
+    }
+    const current = await store.getRequest(buildingId, requestId);
+    if (!current) return json(404, { error: 'request not found' });
+    if (isTerminal(current.status)) {
+      return json(409, {
+        error: `request is ${current.status}; photos can only be added to an open request`,
+        currentStatus: current.status,
+      });
+    }
+    const timestamp = clock();
+    const photos = pruneExpiredPending(parsePhotos(current), timestamp);
+    if (countActivePhotos(photos) >= MAX_PHOTOS_PER_REQUEST) {
+      return json(409, {
+        error: `request already has ${MAX_PHOTOS_PER_REQUEST} photos`,
+      });
+    }
+    const photoId = makeId();
+    const expiresAt = new Date(
+      Date.parse(timestamp) + UPLOAD_SLOT_SECONDS * 1000,
+    ).toISOString();
+    const photo = {
+      photoId,
+      key: photoKeyFor({
+        buildingId,
+        requestId,
+        photoId,
+        extension: value.extension,
+      }),
+      contentType: value.contentType,
+      sizeBytes: value.sizeBytes,
+      status: 'pending',
+      requestedAt: timestamp,
+      requestedBy: role,
+      expiresAt,
+    };
+    const updated = {
+      ...current,
+      updatedAt: timestamp,
+      photosJson: JSON.stringify([...photos, photo]),
+    };
+    const result = await store.updatePhotos(updated, {
+      expectedUpdatedAt: current.updatedAt,
+    });
+    if (!result.updated) {
+      return json(409, {
+        error: 'request has changed since it was read; refresh and retry',
+      });
+    }
+    const upload = await photoStore.presignPut({
+      key: photo.key,
+      contentType: photo.contentType,
+      expiresInSeconds: UPLOAD_SLOT_SECONDS,
+    });
+    return json(201, {
+      photo: {
+        photoId,
+        status: 'pending',
+        contentType: photo.contentType,
+        sizeBytes: photo.sizeBytes,
+        expiresAt,
+      },
+      upload: { ...upload, expiresAt },
+    });
+  }
+
+  // Day 3, step 2: the resident says "uploaded"; S3 is asked what
+  // actually landed. Only an exact size/type match becomes verified
+  // (and therefore visible). Not landed yet is a retryable 409, a
+  // mismatch is a 422 and the object is removed so junk is not kept.
+  // Confirming an already-verified photo is a 200, so a retried
+  // confirm after a network drop is safe.
+  async function confirmPhoto(event, requestId, photoId) {
+    if (!photoStore) {
+      return json(503, { error: 'photo uploads are not configured' });
+    }
+    const buildingId = buildingIdFrom(event);
+    if (!buildingId) {
+      return json(400, { error: 'buildingId query parameter is required' });
+    }
+    const current = await store.getRequest(buildingId, requestId);
+    if (!current) return json(404, { error: 'request not found' });
+    const photos = parsePhotos(current);
+    const photo = photos.find((entry) => entry.photoId === photoId);
+    if (!photo) return json(404, { error: 'photo not found' });
+    if (photo.status === 'verified') {
+      return json(200, { request: publicRequest(current) });
+    }
+    if (photo.status === 'rejected') {
+      return json(409, {
+        error: 'photo was rejected; request a new upload slot',
+        reason: photo.rejectReason,
+      });
+    }
+    const landed = await photoStore.head(photo.key);
+    const verdict = verifyLandedPhoto(photo, landed);
+    if (!verdict.landed) {
+      return json(409, {
+        error: 'photo has not landed in storage yet; finish the upload, then confirm again',
+        photoId,
+        status: 'pending',
+      });
+    }
+    const timestamp = clock();
+    const settled = verdict.ok
+      ? { ...photo, status: 'verified', verifiedAt: timestamp }
+      : {
+          ...photo,
+          status: 'rejected',
+          rejectedAt: timestamp,
+          rejectReason: verdict.reason,
+        };
+    const updated = {
+      ...current,
+      updatedAt: timestamp,
+      photosJson: JSON.stringify(
+        photos.map((entry) => (entry.photoId === photoId ? settled : entry)),
+      ),
+    };
+    const result = await store.updatePhotos(updated, {
+      expectedUpdatedAt: current.updatedAt,
+    });
+    if (!result.updated) {
+      return json(409, {
+        error: 'request has changed since it was read; refresh and retry',
+      });
+    }
+    if (!verdict.ok) {
+      // Best effort: the record already says rejected and the photo
+      // is never shown, so a failed delete is a cleanup item, not a
+      // reason to fail the confirm.
+      try {
+        await photoStore.remove(photo.key);
+      } catch (err) {
+        console.error('rejected photo delete failed', err && err.name);
+      }
+      return json(422, {
+        error: 'landed photo does not match the upload slot',
+        reason: verdict.reason,
+        photoId,
+        status: 'rejected',
+      });
+    }
+    return json(200, { request: publicRequest(updated) });
+  }
+
+  // Viewing is manager-only and short-lived: the bucket stays private,
+  // and a leaked download URL dies in minutes. Residents already have
+  // the photo they took.
+  async function downloadPhoto(event, requestId, photoId, role) {
+    if (role !== 'manager') {
+      return json(403, {
+        error: 'only the manager credential can download photos',
+      });
+    }
+    if (!photoStore) {
+      return json(503, { error: 'photo uploads are not configured' });
+    }
+    const buildingId = buildingIdFrom(event);
+    if (!buildingId) {
+      return json(400, { error: 'buildingId query parameter is required' });
+    }
+    const current = await store.getRequest(buildingId, requestId);
+    if (!current) return json(404, { error: 'request not found' });
+    const photo = parsePhotos(current).find(
+      (entry) => entry.photoId === photoId,
+    );
+    if (!photo) return json(404, { error: 'photo not found' });
+    if (photo.status !== 'verified') {
+      return json(409, {
+        error: 'photo is not verified, so it is not shown',
+        status: photo.status,
+      });
+    }
+    const timestamp = clock();
+    const expiresAt = new Date(
+      Date.parse(timestamp) + DOWNLOAD_SECONDS * 1000,
+    ).toISOString();
+    const extension = photo.key.split('.').pop();
+    const download = await photoStore.presignGet({
+      key: photo.key,
+      contentType: photo.contentType,
+      fileName: `photo-${photoId}.${extension}`,
+      expiresInSeconds: DOWNLOAD_SECONDS,
+    });
+    return json(200, { download: { ...download, expiresAt } });
   }
 
   return async function handler(event) {
@@ -256,6 +498,35 @@ function createHandler({ store, secret, managerSecret, now, newId }) {
         return await transitionRequest(
           event,
           decodeURIComponent(statusMatch[1]),
+          role,
+        );
+      }
+      const slotMatch = path.match(/^\/requests\/([^/]+)\/photo-slots$/);
+      if (method === 'POST' && slotMatch) {
+        return await createPhotoSlot(
+          event,
+          decodeURIComponent(slotMatch[1]),
+          role,
+        );
+      }
+      const confirmMatch = path.match(
+        /^\/requests\/([^/]+)\/photos\/([^/]+)\/confirm$/,
+      );
+      if (method === 'POST' && confirmMatch) {
+        return await confirmPhoto(
+          event,
+          decodeURIComponent(confirmMatch[1]),
+          decodeURIComponent(confirmMatch[2]),
+        );
+      }
+      const downloadMatch = path.match(
+        /^\/requests\/([^/]+)\/photos\/([^/]+)\/download$/,
+      );
+      if (method === 'GET' && downloadMatch) {
+        return await downloadPhoto(
+          event,
+          decodeURIComponent(downloadMatch[1]),
+          decodeURIComponent(downloadMatch[2]),
           role,
         );
       }
@@ -302,6 +573,7 @@ function createDynamoStore(tableName) {
     TransactWriteItemsCommand,
     GetItemCommand,
     QueryCommand,
+    UpdateItemCommand,
   } = require('@aws-sdk/client-dynamodb');
   const client = new DynamoDBClient({});
 
@@ -446,6 +718,37 @@ function createDynamoStore(tableName) {
       }
     },
 
+    // Conditional on updatedAt, like transitions: two photo slots (or a
+    // slot racing a status change) resolve to one winner and a 409,
+    // never a silently overwritten photosJson.
+    async updatePhotos(updated, { expectedUpdatedAt }) {
+      try {
+        await client.send(
+          new UpdateItemCommand({
+            TableName: tableName,
+            Key: marshall({
+              pk: pkFor(updated.buildingId),
+              sk: `REQUEST#${updated.requestId}`,
+            }),
+            UpdateExpression: 'SET photosJson = :photosJson, updatedAt = :updatedAt',
+            ConditionExpression:
+              'attribute_exists(pk) AND updatedAt = :expectedUpdatedAt',
+            ExpressionAttributeValues: marshall({
+              ':photosJson': updated.photosJson,
+              ':updatedAt': updated.updatedAt,
+              ':expectedUpdatedAt': expectedUpdatedAt,
+            }),
+          }),
+        );
+        return { updated: true };
+      } catch (err) {
+        if (err.name === 'ConditionalCheckFailedException') {
+          return { updated: false };
+        }
+        throw err;
+      }
+    },
+
     async listRequests(buildingId, { limit, cursorKey }) {
       const result = await client.send(
         new QueryCommand({
@@ -469,6 +772,76 @@ function createDynamoStore(tableName) {
   };
 }
 
+// Real photo store. Same lazy-require pattern as the DynamoDB store:
+// the SDK v3 (client-s3 + s3-request-presigner) is bundled with the
+// Lambda runtime, so tests inject a fake and never touch AWS. The
+// presigned PUT signs one exact key; it cannot enforce the declared
+// size, which is why confirm verifies the landed object (photos.js).
+function createS3PhotoStore(bucketName) {
+  if (!bucketName) throw new Error('PHOTO_BUCKET is not configured');
+  let s3;
+  let presigner;
+  let client;
+  function load() {
+    if (!s3) {
+      s3 = require('@aws-sdk/client-s3');
+      presigner = require('@aws-sdk/s3-request-presigner');
+      client = new s3.S3Client({});
+    }
+    return { s3, presigner, client };
+  }
+  return {
+    async presignPut({ key, contentType, expiresInSeconds }) {
+      const sdk = load();
+      const command = new sdk.s3.PutObjectCommand({
+        Bucket: bucketName,
+        Key: key,
+        ContentType: contentType,
+      });
+      const url = await sdk.presigner.getSignedUrl(sdk.client, command, {
+        expiresIn: expiresInSeconds,
+      });
+      return { url, method: 'PUT', headers: { 'content-type': contentType } };
+    },
+    async presignGet({ key, contentType, fileName, expiresInSeconds }) {
+      const sdk = load();
+      const command = new sdk.s3.GetObjectCommand({
+        Bucket: bucketName,
+        Key: key,
+        ResponseContentType: contentType,
+        ResponseContentDisposition: `attachment; filename="${fileName}"`,
+      });
+      const url = await sdk.presigner.getSignedUrl(sdk.client, command, {
+        expiresIn: expiresInSeconds,
+      });
+      return { url, method: 'GET', headers: {} };
+    },
+    async head(key) {
+      const sdk = load();
+      try {
+        const result = await sdk.client.send(
+          new sdk.s3.HeadObjectCommand({ Bucket: bucketName, Key: key }),
+        );
+        return {
+          sizeBytes: result.ContentLength,
+          contentType: result.ContentType,
+        };
+      } catch (err) {
+        if (err.name === 'NotFound' || err.$metadata?.httpStatusCode === 404) {
+          return null;
+        }
+        throw err;
+      }
+    },
+    async remove(key) {
+      const sdk = load();
+      await sdk.client.send(
+        new sdk.s3.DeleteObjectCommand({ Bucket: bucketName, Key: key }),
+      );
+    },
+  };
+}
+
 // Lambda entry point. Built once per container; env vars come from
 // template.yaml (secret is a NoEcho deploy parameter, never committed).
 let cachedHandler = null;
@@ -476,6 +849,7 @@ async function lambdaHandler(event) {
   if (!cachedHandler) {
     cachedHandler = createHandler({
       store: createDynamoStore(process.env.TABLE_NAME),
+      photoStore: createS3PhotoStore(process.env.PHOTO_BUCKET),
       secret: process.env.STRATA_SECRET,
       managerSecret: process.env.MANAGER_SECRET,
     });
@@ -486,6 +860,7 @@ async function lambdaHandler(event) {
 module.exports = {
   createHandler,
   createDynamoStore,
+  createS3PhotoStore,
   handler: lambdaHandler,
   // Exported for tests.
   secretMatches,
