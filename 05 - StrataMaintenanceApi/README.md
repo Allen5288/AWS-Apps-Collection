@@ -6,8 +6,8 @@ them. The expensive failures are quiet ones: a burst pipe filed as "low"
 because the resident was being polite, the same leak lodged three times
 by three neighbours and sent to three plumbers, a safety fault sitting
 under a pile of cleaning requests. This case builds the intake so those
-cannot happen quietly. **Day 2 of 5 — intake, read side and the status
-workflow. Not deployed.**
+cannot happen quietly. **Day 3 of 5 — intake, read side, status
+workflow and photo upload slots. Not deployed.**
 
 ## What this is for
 
@@ -21,16 +21,16 @@ and phone messages — without running a server.
 - **Day 1:** create / list / get requests. Category rules derive
   urgency; duplicate open requests are rejected with a `409`; the list
   is sorted for triage (safety first, then urgency, then oldest).
-- **Day 2 (this commit):** status workflow — `lodged -> triaged ->
+- **Day 2:** status workflow — `lodged -> triaged ->
   scheduled -> in-progress -> completed`, plus `cancelled` — guarded by
   conditional updates, with append-only history. Completing or
   cancelling removes the duplicate guard in the same transaction, so
   the same fault can be lodged again later. Per-role credentials
   (resident vs manager) replace the single shared secret.
-- **Day 3:** photo upload slots — a presigned PUT per request so
-  residents attach a photo of the fault straight to a private S3
-  bucket, with landed-file verification before the photo is shown to
-  the manager.
+- **Day 3 (this commit):** photo upload slots — a presigned PUT per
+  request so residents attach a photo of the fault straight to a
+  private S3 bucket, with landed-file verification before the photo
+  is shown to the manager, and a manager-only presigned download.
 - **Day 4:** notifications and alarms — safety-flagged and urgent
   requests notify the manager immediately (SNS), routine ones batch
   into a daily digest; CloudWatch alarms for API 5xx and function
@@ -39,13 +39,14 @@ and phone messages — without running a server.
   requests, cost model with labelled assumptions, cleanup script,
   first-deploy checklist.
 
-## Architecture (Day 2)
+## Architecture (Day 3)
 
 ```
 Resident app / portal                 Manager triage view
       |  POST /requests                     |  GET /requests?buildingId=
-      |  (resident secret)                  |  GET /requests/{id}?buildingId=
-      |                                     |  PATCH /requests/{id}/status
+      |  POST /requests/{id}/photo-slots    |  GET /requests/{id}?buildingId=
+      |  POST .../photos/{photoId}/confirm  |  PATCH /requests/{id}/status
+      |  (resident secret)                  |  GET .../photos/{photoId}/download
       |                                     |  (manager secret)
       v                                     v
 API Gateway HTTP API  (throttled: 10 req/s, burst 20; access logs, 14 days)
@@ -54,11 +55,17 @@ API Gateway HTTP API  (throttled: 10 req/s, burst 20; access logs, 14 days)
 Lambda (nodejs20.x, arm64, reserved concurrency 10)
       |  validate -> derive urgency -> transact-write record + guard
       |  transition -> conditional update (+ guard delete on close)
-      v
-DynamoDB (on-demand, PITR, encrypted)
-  pk = BUILDING#<buildingId>
-  sk = REQUEST#<requestId>
-  sk = DUP#<fingerprint>        one guard per open request
+      |  photo slot -> pending record -> presign one PUT (15 minutes)
+      |  confirm -> HeadObject -> exact size/type? verified : rejected
+      +--> DynamoDB (on-demand, PITR, encrypted)
+      |      pk = BUILDING#<buildingId>
+      |      sk = REQUEST#<requestId>   (historyJson, photosJson on item)
+      |      sk = DUP#<fingerprint>     one guard per open request
+      +--> S3 photo bucket (private, encrypted, versioned)
+             buildings/<buildingId>/requests/<requestId>/<photoId>.<ext>
+      ^
+      |  presigned PUT (resident uploads bytes straight to S3)
+      |  presigned GET (manager downloads, 5 minutes)
 ```
 
 ## Rules that matter
@@ -121,6 +128,31 @@ DynamoDB (on-demand, PITR, encrypted)
   `x-strata-secret`: the resident secret lodges and reads; only the
   manager secret can `PATCH` status (`403` otherwise). The role is
   decided by which secret matched, before routing.
+- **A photo slot is a declaration, not a photo.** The resident
+  declares the image type (`image/jpeg`, `image/png`, `image/webp`
+  or `image/heic`) and the exact byte size (at most 10 MiB) up
+  front; the server chooses the S3 key — the client's file name is
+  never used, so it cannot steer where the object lands — records a
+  `pending` photo on the request, and only then issues a presigned
+  PUT for that one key, valid 15 minutes. The bytes go straight to
+  S3; they never pass through Lambda. At most 6 active photos per
+  request, and only while the request is open.
+- **Nothing is shown until the landed file is verified.** A
+  presigned PUT signs the key, not the caller's honesty about type
+  or size, so the confirm step asks S3 what actually landed
+  (`HeadObject`) and compares exact size and content type with the
+  declaration. Match: `verified`, and only then does the photo
+  appear on the request. Not landed yet: a retryable `409`.
+  Mismatch: `422`, the record is marked `rejected` and the object
+  is deleted, so junk is not kept or shown. Confirming an
+  already-verified photo is a `200`, so a retried confirm after a
+  network drop is safe. A pending slot that expires unconfirmed is
+  pruned when the next slot is requested, so closing the app
+  mid-upload does not eat one of the six places forever.
+- **Viewing is manager-only and short-lived.** The bucket is
+  private (all public access blocked); the manager gets a
+  presigned GET valid 5 minutes, and only for a `verified` photo.
+  The S3 key is never returned by the API.
 
 ## API
 
@@ -181,11 +213,44 @@ other-building id, `409` for an illegal move or a stale
 `expectedStatus`/`expectedUpdatedAt` — the `409` body carries
 `currentStatus` and `allowedTransitions`.
 
+### `POST /requests/{requestId}/photo-slots?buildingId=<id>`
+
+```json
+{ "contentType": "image/jpeg", "sizeBytes": 204800 }
+```
+
+`201` with the pending photo and the upload instruction:
+`upload.method` is `PUT`, `upload.url` is the presigned URL,
+`upload.headers` carries the content type to send, and both expire
+in 15 minutes. Upload the file bytes straight to that URL, then
+confirm. `400` for a non-image type or a size outside 1 byte–10 MiB,
+`404` for an unknown or other-building request, `409` when the
+request is already completed/cancelled or already has 6 active
+photos.
+
+### `POST /requests/{requestId}/photos/{photoId}/confirm?buildingId=<id>`
+
+No body. `200` with the request (the photo now listed under
+`photos`) once the landed object matches the declaration exactly.
+`409` while the upload has not landed yet — finish it and confirm
+again — or if the photo was already rejected. `422` when the landed
+size or type differs from the declaration; the object is deleted
+and the photo is never shown. `404` for an unknown request or
+photo.
+
+### `GET /requests/{requestId}/photos/{photoId}/download?buildingId=<id>` (manager only)
+
+`200` with `download.url`, a presigned GET valid 5 minutes.
+`403` with the resident credential, `409` for a photo that is not
+verified yet, `404` for an unknown request or photo. Request
+responses list verified photos as `photos: [{ photoId, contentType,
+sizeBytes, verifiedAt }]` — never the S3 key.
+
 ## Run the tests
 
 No dependencies; the AWS SDK v3 bundled with the Lambda runtime is
-required lazily, only when the real DynamoDB store is built, so the
-rules and handler run offline against an in-memory fake:
+required lazily, only when the real DynamoDB/S3 stores are built, so
+the rules and handler run offline against in-memory fakes:
 
 ```sh
 npm test
@@ -194,8 +259,9 @@ npm test
 ## Deploy (not done yet)
 
 This stack has **not** been deployed: no live endpoint, no real
-DynamoDB or API Gateway calls, and the template has text-level checks
-only (no `sam validate` against an account yet). When it is time:
+DynamoDB, S3 or API Gateway calls, and the template has text-level
+checks only (no `sam validate` against an account yet). When it is
+time:
 
 ```sh
 sam build
@@ -206,8 +272,21 @@ sam deploy --guided   # supply StrataSecret + ManagerSecret when prompted; never
 
 - Least privilege: the function can only `PutItem` / `GetItem` /
   `Query` / `UpdateItem` / `DeleteItem` / `TransactWriteItems` on its
-  own table — no `Scan`, nothing else. `DeleteItem` exists for
-  duplicate-guard removal on close; the code never deletes a request.
+  own table — no `Scan` — plus `s3:PutObject` / `s3:GetObject` /
+  `s3:DeleteObject` under `buildings/*` in its own photo bucket (no
+  `ListBucket`; keys come from the request record, never from
+  listing). `DeleteItem` exists for duplicate-guard removal on
+  close; the code never deletes a request. `s3:DeleteObject`
+  removes a landed upload that failed verification.
+- The photo bucket blocks all public access and is encrypted and
+  versioned; the only way in or out is a presigned URL the function
+  issues after checking the request and the photo's state. Bucket
+  CORS allows browser `PUT`/`GET` from any origin because the
+  presigned URL is the credential — tighten `AllowedOrigins` to the
+  portal origin at deploy time. A pending slot whose bytes landed
+  but was never confirmed (and then pruned) leaves an unreferenced
+  object that is never shown; the Day 5 retention sweep owns
+  orphan cleanup.
 - Access logs carry no request body or headers, so resident names,
   emails and fault descriptions stay out of logs. Handler error logs
   carry the error name only.

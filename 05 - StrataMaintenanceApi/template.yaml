@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Strata Maintenance API (Day 2 of 5): residents lodge maintenance
+  Strata Maintenance API (Day 3 of 5): residents lodge maintenance
   requests for a strata building and the manager triages them.
   POST /requests validates the request, derives urgency from the
   category (water leak / electrical / lift are always urgent;
@@ -13,6 +13,10 @@ Description: >
   request lodged -> triaged -> scheduled -> in-progress -> completed,
   or cancelled, with conditional updates and append-only history;
   closing removes the duplicate guard in the same transaction.
+  POST /requests/{requestId}/photo-slots issues a presigned PUT to a
+  private S3 bucket; the photo is only shown after the confirm step
+  verifies the landed object matches the declared type and size, and
+  the manager downloads it via a short-lived presigned GET.
   Not deployed.
 
 Parameters:
@@ -43,6 +47,7 @@ Globals:
     Environment:
       Variables:
         TABLE_NAME: !Ref RequestsTable
+        PHOTO_BUCKET: !Ref PhotoBucket
         STRATA_SECRET: !Ref StrataSecret
         MANAGER_SECRET: !Ref ManagerSecret
 
@@ -67,6 +72,53 @@ Resources:
         PointInTimeRecoveryEnabled: true
       SSESpecification:
         SSEEnabled: true
+
+  PhotoBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      # Photos of the inside of people's homes: nothing public, ever.
+      # Access is only via short-lived presigned URLs the function
+      # issues after checking the request and the photo's state.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      # Current versions are evidence for the job and are never
+      # expired by lifecycle here; retention is a Day 5 decision.
+      # Superseded versions (a stray re-PUT under the same key) age
+      # out, and abandoned multipart uploads are aborted so they
+      # cannot bill quietly.
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-noncurrent-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 90
+          - Id: abort-incomplete-multipart
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      # The resident's browser PUTs straight to S3 with the presigned
+      # URL, so the bucket needs CORS. The URL itself is the
+      # credential; tighten AllowedOrigins to the portal origin at
+      # deploy time.
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods:
+              - PUT
+              - GET
+            AllowedOrigins:
+              - '*'
+            AllowedHeaders:
+              - content-type
+            MaxAge: 300
 
   RequestsApi:
     Type: AWS::Serverless::HttpApi
@@ -122,6 +174,24 @@ Resources:
             ApiId: !Ref RequestsApi
             Method: PATCH
             Path: /requests/{requestId}/status
+        CreatePhotoSlot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref RequestsApi
+            Method: POST
+            Path: /requests/{requestId}/photo-slots
+        ConfirmPhoto:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref RequestsApi
+            Method: POST
+            Path: /requests/{requestId}/photos/{photoId}/confirm
+        DownloadPhoto:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref RequestsApi
+            Method: GET
+            Path: /requests/{requestId}/photos/{photoId}/download
       Policies:
         # Least privilege: this function can only read and write its own
         # table. No Scan, no access to any other resource. UpdateItem
@@ -138,6 +208,18 @@ Resources:
                 - dynamodb:DeleteItem
                 - dynamodb:TransactWriteItems
               Resource: !GetAtt RequestsTable.Arn
+            # Day 3: presigned PUT/GET and HeadObject run on the
+            # function's credentials, scoped to the buildings/ prefix
+            # of its own bucket. DeleteObject removes a landed object
+            # that failed verification. No ListBucket: keys are known
+            # from the request record, never discovered by listing.
+            - Sid: OwnPhotoPrefixOnly
+              Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+                - s3:DeleteObject
+              Resource: !Sub '${PhotoBucket.Arn}/buildings/*'
 
 Outputs:
   ApiUrl:
@@ -146,3 +228,6 @@ Outputs:
   TableName:
     Description: DynamoDB table holding requests and duplicate guards
     Value: !Ref RequestsTable
+  PhotoBucketName:
+    Description: Private bucket holding verified request photos
+    Value: !Ref PhotoBucket
