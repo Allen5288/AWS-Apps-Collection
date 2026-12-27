@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Strata Maintenance API (Day 3 of 5): residents lodge maintenance
+  Strata Maintenance API (Day 4 of 5): residents lodge maintenance
   requests for a strata building and the manager triages them.
   POST /requests validates the request, derives urgency from the
   category (water leak / electrical / lift are always urgent;
@@ -17,6 +17,10 @@ Description: >
   private S3 bucket; the photo is only shown after the confirm step
   verifies the landed object matches the declared type and size, and
   the manager downloads it via a short-lived presigned GET.
+  Safety-flagged and urgent requests publish to the manager SNS topic
+  the moment they are lodged; routine requests batch into a scheduled
+  daily digest from a second function. CloudWatch alarms on API 5xx
+  and both functions' errors publish to a separate alarm topic.
   Not deployed.
 
 Parameters:
@@ -37,6 +41,27 @@ Parameters:
       resident secret can do, plus PATCH status transitions. Passed at
       deploy time, never committed.
 
+  ManagerNotificationEmail:
+    Type: String
+    Default: ''
+    Description: >
+      Optional email subscribed to both the manager topic (immediate
+      safety/urgent notifications + daily digest) and the alarm topic.
+      Empty means the topics exist with no subscriber — notifications
+      publish to nobody, which is a deploy-time choice, not a code
+      path. SNS emails a confirmation link that must be accepted
+      before anything is delivered.
+  DigestBuildingIds:
+    Type: String
+    Default: harbour-view
+    Description: >
+      Comma-separated building ids the daily digest covers. The digest
+      queries each building's partition; there is no Scan to discover
+      buildings, so a new building joins the digest by adding it here.
+
+Conditions:
+  HasManagerEmail: !Not [!Equals [!Ref ManagerNotificationEmail, '']]
+
 Globals:
   Function:
     Runtime: nodejs20.x
@@ -47,9 +72,7 @@ Globals:
     Environment:
       Variables:
         TABLE_NAME: !Ref RequestsTable
-        PHOTO_BUCKET: !Ref PhotoBucket
-        STRATA_SECRET: !Ref StrataSecret
-        MANAGER_SECRET: !Ref ManagerSecret
+        MANAGER_TOPIC_ARN: !Ref ManagerTopic
 
 Resources:
   RequestsTable:
@@ -149,6 +172,11 @@ Resources:
       CodeUri: src/
       Handler: handler.handler
       ReservedConcurrentExecutions: 10
+      Environment:
+        Variables:
+          PHOTO_BUCKET: !Ref PhotoBucket
+          STRATA_SECRET: !Ref StrataSecret
+          MANAGER_SECRET: !Ref ManagerSecret
       Events:
         CreateRequest:
           Type: HttpApi
@@ -220,6 +248,160 @@ Resources:
                 - s3:GetObject
                 - s3:DeleteObject
               Resource: !Sub '${PhotoBucket.Arn}/buildings/*'
+            # Day 4: immediate safety/urgent notifications publish to
+            # the manager topic only — not the alarm topic, not any
+            # other topic in the account.
+            - Sid: OwnManagerTopicOnly
+              Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref ManagerTopic
+
+  ManagerTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Strata maintenance notifications
+
+  ManagerTopicEmail:
+    Type: AWS::SNS::Subscription
+    Condition: HasManagerEmail
+    Properties:
+      TopicArn: !Ref ManagerTopic
+      Protocol: email
+      Endpoint: !Ref ManagerNotificationEmail
+
+  # Alarms get their own topic so an API outage does not arrive
+  # dressed as a maintenance request, and subscription filters on the
+  # manager topic stay about jobs, not infrastructure.
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Strata maintenance alarms
+
+  AlarmTopicEmail:
+    Type: AWS::SNS::Subscription
+    Condition: HasManagerEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref ManagerNotificationEmail
+
+  # CloudWatch publishes alarm state changes as the cloudwatch service
+  # principal; without this the alarms fire into a topic that refuses
+  # them. Scoped to this account's alarms.
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref AlarmTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # Daily digest (Day 4): a second, small function on a schedule. It
+  # only reads the table (Query per configured building — no Scan) and
+  # publishes to the manager topic; it never sees the role secrets or
+  # the photo bucket. 21:00 UTC is 08:00 in Sydney during daylight
+  # saving and 07:00 in winter — EventBridge rules run on UTC, and an
+  # hour's drift is acceptable for a digest; the 24-hour window in
+  # notifications.js is what keeps requests from being digested twice.
+  DigestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: handler.digestHandler
+      ReservedConcurrentExecutions: 1
+      Environment:
+        Variables:
+          DIGEST_BUILDING_IDS: !Ref DigestBuildingIds
+      Events:
+        DailyDigest:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 21 * * ? *)
+            Description: Daily digest of routine strata maintenance requests
+            Enabled: true
+      Policies:
+        - Statement:
+            - Sid: ReadOwnTableOnly
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !GetAtt RequestsTable.Arn
+            - Sid: OwnManagerTopicOnly
+              Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref ManagerTopic
+
+  # One API 5xx in five minutes pages the alarm topic: this API's
+  # legitimate traffic is a building's residents, so a 5xx is never
+  # background noise at this scale. Missing data is not breaching — a
+  # quiet night is not an outage.
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Strata API returning 5xx responses
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref RequestsApi
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopic
+
+  RequestsFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Strata requests function errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref RequestsFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopic
+
+  # The digest failing silently is the failure mode Day 4 exists to
+  # prevent, so the digest function gets its own error alarm.
+  DigestFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Strata daily digest function errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref DigestFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopic
 
 Outputs:
   ApiUrl:
@@ -231,3 +413,9 @@ Outputs:
   PhotoBucketName:
     Description: Private bucket holding verified request photos
     Value: !Ref PhotoBucket
+  ManagerTopicArn:
+    Description: SNS topic for immediate notifications and the daily digest
+    Value: !Ref ManagerTopic
+  AlarmTopicArn:
+    Description: SNS topic for CloudWatch alarm notifications
+    Value: !Ref AlarmTopic

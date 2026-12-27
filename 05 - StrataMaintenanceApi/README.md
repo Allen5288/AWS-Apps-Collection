@@ -6,8 +6,9 @@ them. The expensive failures are quiet ones: a burst pipe filed as "low"
 because the resident was being polite, the same leak lodged three times
 by three neighbours and sent to three plumbers, a safety fault sitting
 under a pile of cleaning requests. This case builds the intake so those
-cannot happen quietly. **Day 3 of 5 — intake, read side, status
-workflow and photo upload slots. Not deployed.**
+cannot happen quietly. **Day 4 of 5 — intake, read side, status
+workflow, photo upload slots, notifications and alarms. Not
+deployed.**
 
 ## What this is for
 
@@ -27,19 +28,19 @@ and phone messages — without running a server.
   cancelling removes the duplicate guard in the same transaction, so
   the same fault can be lodged again later. Per-role credentials
   (resident vs manager) replace the single shared secret.
-- **Day 3 (this commit):** photo upload slots — a presigned PUT per
+- **Day 3:** photo upload slots — a presigned PUT per
   request so residents attach a photo of the fault straight to a
   private S3 bucket, with landed-file verification before the photo
   is shown to the manager, and a manager-only presigned download.
-- **Day 4:** notifications and alarms — safety-flagged and urgent
-  requests notify the manager immediately (SNS), routine ones batch
-  into a daily digest; CloudWatch alarms for API 5xx and function
-  errors.
+- **Day 4 (this commit):** notifications and alarms — safety-flagged
+  and urgent requests notify the manager immediately (SNS), routine
+  ones batch into a daily digest; CloudWatch alarms for API 5xx and
+  function errors.
 - **Day 5:** operations and close — runbook, retention for completed
   requests, cost model with labelled assumptions, cleanup script,
   first-deploy checklist.
 
-## Architecture (Day 3)
+## Architecture (Day 4)
 
 ```
 Resident app / portal                 Manager triage view
@@ -57,6 +58,9 @@ Lambda (nodejs20.x, arm64, reserved concurrency 10)
       |  transition -> conditional update (+ guard delete on close)
       |  photo slot -> pending record -> presign one PUT (15 minutes)
       |  confirm -> HeadObject -> exact size/type? verified : rejected
+      |  lodge -> safety/urgent? publish to manager topic now
+      |           routine? leave for the daily digest
+      +--> SNS manager topic -> manager email (subscription optional)
       +--> DynamoDB (on-demand, PITR, encrypted)
       |      pk = BUILDING#<buildingId>
       |      sk = REQUEST#<requestId>   (historyJson, photosJson on item)
@@ -66,6 +70,17 @@ Lambda (nodejs20.x, arm64, reserved concurrency 10)
       ^
       |  presigned PUT (resident uploads bytes straight to S3)
       |  presigned GET (manager downloads, 5 minutes)
+
+EventBridge schedule (daily 21:00 UTC)
+      |
+      v
+Digest Lambda (same code, handler.digestHandler, concurrency 1)
+      |  Query each configured building -> routine, open, lodged in
+      |  the last 24 hours -> one SNS message, or nothing on a
+      |  quiet day
+
+CloudWatch alarms (API 5xx, both functions' errors)
+      +--> SNS alarm topic -> manager email
 ```
 
 ## Rules that matter
@@ -79,8 +94,9 @@ Lambda (nodejs20.x, arm64, reserved concurrency 10)
   `high`, say).
 - **Safety flag is narrower than urgent.** `electrical` and `lift` set
   `safetyFlag: true` — someone could be hurt right now — while a water
-  leak is urgent property damage. Day 4 pages the manager on the flag
-  and batches the rest.
+  leak is urgent property damage. Day 4 notifies the manager
+  immediately on the flag (and on any urgent request) and batches
+  the rest into the daily digest.
 - **Duplicate open requests are a `409`.** The fingerprint is building +
   unit + category + normalised title ("Leaking tap!!" and "leaking tap"
   from unit 4B match; the same title from 5B is a different job). The
@@ -153,6 +169,48 @@ Lambda (nodejs20.x, arm64, reserved concurrency 10)
   private (all public access blocked); the manager gets a
   presigned GET valid 5 minutes, and only for a `verified` photo.
   The S3 key is never returned by the API.
+- **Urgent interrupts, routine batches.** A safety-flagged or urgent
+  request publishes to the manager SNS topic as soon as it is lodged
+  (`[SAFETY]` / `[URGENT]` subject, message attributes for
+  subscription filtering); everything else waits for one daily
+  digest. The split uses the stored urgency — the category floor
+  included — never what the resident asked for, so a burst pipe
+  filed as "low" still interrupts. A duplicate lodgement (`409`)
+  does not notify again: the original already did, and re-paging
+  for every neighbour who reports the same leak is how alerts get
+  muted.
+- **A notification failure never fails the lodgement.** The request
+  is stored before the publish is attempted; if SNS fails, the
+  resident still gets `201` with
+  `notification: { channel: "immediate", status: "failed" }`
+  instead of a `500` that invites a retry into the duplicate
+  guard's `409`. Success reports `status: "sent"` with the SNS
+  message id; routine requests report
+  `{ channel: "digest", status: "queued" }`.
+- **The digest is a work list with a 24-hour window.** A second
+  function on a daily schedule (21:00 UTC — 08:00 Sydney in daylight
+  saving, 07:00 in winter; EventBridge rules run on UTC) queries
+  each configured building (`DigestBuildingIds` parameter, still no
+  `Scan`) and sends one message listing routine requests still open
+  and lodged in the last 24 hours, triage-ordered, capped at 50
+  lines with the overflow named. The window is `(now − 24h, now]`,
+  so nothing is digested twice and nothing falls between days
+  while the schedule runs; a quiet day sends nothing at all.
+- **Messages carry no personal details.** Building, unit, category,
+  title, location and request id — no resident name, contact email
+  or fault description. Inboxes get forwarded and kept; personal
+  details stay on the request record behind the manager credential.
+- **Alarms are separate from jobs.** CloudWatch alarms on API `5xx`
+  and both functions' `Errors` (≥1 in five minutes, missing data
+  not breaching) publish to their own alarm topic, so an outage
+  does not arrive dressed as a maintenance request. The digest
+  function gets an alarm of its own: the digest failing silently is
+  exactly the failure this day exists to prevent. Both topics take
+  an optional email subscription (`ManagerNotificationEmail`
+  parameter; SNS sends a confirmation link that must be accepted).
+  With no email supplied the topics exist with no subscriber —
+  notifications publish to nobody, which is a deploy-time choice,
+  not a code path.
 
 ## API
 
@@ -178,9 +236,14 @@ status transitions.
 ```
 
 `201` with the stored request — note `urgency: "urgent"` and
-`raisedByCategory: true` even though the resident asked for `low`.
-`400` with per-field errors, or `409` with `existingRequestId` when the
-same open request already exists.
+`raisedByCategory: true` even though the resident asked for `low` —
+plus a `notification` field: `{ channel: "immediate", status: "sent",
+messageId }` for safety-flagged/urgent requests (`"failed"` or
+`"not-configured"` if the publish could not happen; the lodgement
+still succeeds), or `{ channel: "digest", status: "queued" }` for
+routine ones. `400` with per-field errors, or `409` with
+`existingRequestId` when the same open request already exists (a
+duplicate does not notify again).
 
 Categories: `water-leak`, `electrical`, `lift`, `plumbing`,
 `doors-and-locks`, `lighting`, `cleaning`, `noise`, `common-area`,
@@ -249,8 +312,9 @@ sizeBytes, verifiedAt }]` — never the S3 key.
 ## Run the tests
 
 No dependencies; the AWS SDK v3 bundled with the Lambda runtime is
-required lazily, only when the real DynamoDB/S3 stores are built, so
-the rules and handler run offline against in-memory fakes:
+required lazily, only when the real DynamoDB/S3/SNS stores are built,
+so the rules and handlers run offline against in-memory fakes
+(74 tests):
 
 ```sh
 npm test
@@ -259,25 +323,34 @@ npm test
 ## Deploy (not done yet)
 
 This stack has **not** been deployed: no live endpoint, no real
-DynamoDB, S3 or API Gateway calls, and the template has text-level
-checks only (no `sam validate` against an account yet). When it is
-time:
+DynamoDB, S3, SNS or API Gateway calls, no alarm has ever fired, and
+the template has text-level checks only (no `sam validate` against an
+account yet). When it is time:
 
 ```sh
 sam build
 sam deploy --guided   # supply StrataSecret + ManagerSecret when prompted; never commit them
+                      # optionally ManagerNotificationEmail + DigestBuildingIds
+                      # then accept the SNS confirmation email(s)
 ```
 
 ## Security notes
 
-- Least privilege: the function can only `PutItem` / `GetItem` /
-  `Query` / `UpdateItem` / `DeleteItem` / `TransactWriteItems` on its
-  own table — no `Scan` — plus `s3:PutObject` / `s3:GetObject` /
-  `s3:DeleteObject` under `buildings/*` in its own photo bucket (no
-  `ListBucket`; keys come from the request record, never from
-  listing). `DeleteItem` exists for duplicate-guard removal on
-  close; the code never deletes a request. `s3:DeleteObject`
-  removes a landed upload that failed verification.
+- Least privilege: the requests function can only `PutItem` /
+  `GetItem` / `Query` / `UpdateItem` / `DeleteItem` /
+  `TransactWriteItems` on its own table — no `Scan` — plus
+  `s3:PutObject` / `s3:GetObject` / `s3:DeleteObject` under
+  `buildings/*` in its own photo bucket (no `ListBucket`; keys come
+  from the request record, never from listing) and `sns:Publish` on
+  the manager topic only. `DeleteItem` exists for duplicate-guard
+  removal on close; the code never deletes a request.
+  `s3:DeleteObject` removes a landed upload that failed
+  verification. The digest function is narrower still: `Query` on
+  the table and `sns:Publish` on the manager topic, and it never
+  receives the role secrets or the photo bucket name (they moved
+  from template `Globals` onto the requests function on Day 4).
+  Neither function can publish to the alarm topic; only CloudWatch
+  can, via a topic policy scoped to this account.
 - The photo bucket blocks all public access and is encrypted and
   versioned; the only way in or out is a presigned URL the function
   issues after checking the request and the photo's state. Bucket

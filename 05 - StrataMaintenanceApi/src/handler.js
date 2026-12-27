@@ -1,8 +1,10 @@
 'use strict';
 
-// Days 1-3 HTTP handler: create / list / get requests, the
-// manager-only status workflow (Day 2), and photo upload slots with
-// landed-file verification (Day 3).
+// Days 1-4 handlers: create / list / get requests, the manager-only
+// status workflow (Day 2), photo upload slots with landed-file
+// verification (Day 3), and notifications (Day 4 — safety/urgent
+// requests notify the manager immediately on lodgement, routine ones
+// batch into a scheduled daily digest; see notifications.js).
 // All rules live in requests.js (pure, tested offline). This file owns
 // HTTP shape, the shared-secret check, and DynamoDB access behind a
 // small store interface so tests can inject an in-memory fake — the AWS
@@ -34,6 +36,11 @@ const {
   UPLOAD_SLOT_SECONDS,
   DOWNLOAD_SECONDS,
 } = require('./photos');
+const {
+  notificationChannel,
+  immediateNotification,
+  buildDigest,
+} = require('./notifications');
 
 function json(statusCode, payload) {
   return {
@@ -99,6 +106,9 @@ function decodeCursor(cursor) {
 //   head(key) -> { sizeBytes, contentType } | null
 //   remove(key) -> best-effort delete of a rejected upload
 //
+// Notifier interface (real SNS implementation below, fake in tests):
+//   publish({ subject, message, attributes }) -> { messageId }
+//
 // Keys: pk = BUILDING#<buildingId>
 //       sk = REQUEST#<requestId>   the request itself
 //       sk = DUP#<fingerprint>     duplicate guard, one per open request
@@ -112,7 +122,7 @@ function decodeCursor(cursor) {
 // manager secret can move a request through the workflow. The resident
 // secret cannot be upgraded by guessing at routes — the role is decided
 // by which secret matched, before routing.
-function createHandler({ store, photoStore, secret, managerSecret, now, newId }) {
+function createHandler({ store, photoStore, notifier, secret, managerSecret, now, newId }) {
   const clock = now || (() => new Date().toISOString());
   const makeId = newId || (() => crypto.randomUUID());
 
@@ -122,6 +132,33 @@ function createHandler({ store, photoStore, secret, managerSecret, now, newId })
     ...toPublicRequest(item),
     photos: publicPhotos(item),
   });
+
+  // Day 4: safety-flagged and urgent requests notify the manager the
+  // moment they are lodged; routine ones wait for the daily digest.
+  // The request is already stored when this runs, so a notification
+  // failure must not fail the lodgement — a 500 here would invite a
+  // retry that lands on the duplicate guard's 409, and the resident
+  // would think the job was never lodged. The outcome is reported on
+  // the response instead, and the failure is logged by error name.
+  async function notifyOnLodgement(item) {
+    if (notificationChannel(item) === 'digest') {
+      return { channel: 'digest', status: 'queued' };
+    }
+    if (!notifier) {
+      return { channel: 'immediate', status: 'not-configured' };
+    }
+    try {
+      const sent = await notifier.publish(immediateNotification(item));
+      return {
+        channel: 'immediate',
+        status: 'sent',
+        ...(sent && sent.messageId ? { messageId: sent.messageId } : {}),
+      };
+    } catch (err) {
+      console.error('immediate notification failed', err && err.name);
+      return { channel: 'immediate', status: 'failed' };
+    }
+  }
 
   async function createRequest(event, role) {
     const body = parseBody(event);
@@ -143,13 +180,17 @@ function createHandler({ store, photoStore, secret, managerSecret, now, newId })
     };
     const result = await store.createRequest(item);
     if (!result.created) {
+      // No notification on a duplicate: the original lodgement already
+      // notified (or queued for the digest), and re-paging the manager
+      // for a neighbour reporting the same leak is how alerts get muted.
       return json(409, {
         error:
           'an open request for this unit, category and title already exists',
         existingRequestId: result.existingRequestId,
       });
     }
-    return json(201, { request: publicRequest(item) });
+    const notification = await notifyOnLodgement(item);
+    return json(201, { request: publicRequest(item), notification });
   }
 
   async function listRequests(event) {
@@ -842,6 +883,87 @@ function createS3PhotoStore(bucketName) {
   };
 }
 
+// Day 4 daily digest, invoked on a schedule (template.yaml), not over
+// HTTP: page through each configured building's requests (Query per
+// building — still no Scan), keep the routine ones lodged in the last
+// 24 hours, and publish one message. A quiet day publishes nothing.
+// Misconfiguration throws rather than returning quietly, so the
+// digest function's error alarm fires instead of the digest silently
+// never arriving.
+function createDigestHandler({ store, notifier, buildingIds, now }) {
+  const clock = now || (() => new Date().toISOString());
+  const buildings = [...new Set(
+    (Array.isArray(buildingIds)
+      ? buildingIds
+      : String(buildingIds || '').split(','))
+      .map((id) => String(id).trim())
+      .filter(Boolean),
+  )];
+  return async function digestHandler() {
+    if (!notifier) throw new Error('manager topic is not configured');
+    if (buildings.length === 0) {
+      throw new Error('no digest building ids are configured');
+    }
+    const items = [];
+    for (const buildingId of buildings) {
+      let cursorKey = null;
+      do {
+        const page = await store.listRequests(buildingId, {
+          limit: 100,
+          cursorKey,
+        });
+        items.push(...page.items);
+        cursorKey = page.lastKey;
+      } while (cursorKey);
+    }
+    const digest = buildDigest(items, clock());
+    if (!digest) return { sent: false, count: 0 };
+    const sent = await notifier.publish(digest);
+    return {
+      sent: true,
+      count: digest.count,
+      ...(sent && sent.messageId ? { messageId: sent.messageId } : {}),
+    };
+  };
+}
+
+// Real notifier. Same lazy-require pattern as the other stores: the
+// SDK v3 SNS client is bundled with the Lambda runtime, so tests
+// inject a fake and never touch AWS. Returns null without a topic ARN
+// so the HTTP handler can report 'not-configured' instead of crashing
+// lodgements in an environment where notifications were never wired.
+function createSnsNotifier(topicArn) {
+  if (!topicArn) return null;
+  let sns;
+  let client;
+  function load() {
+    if (!sns) {
+      sns = require('@aws-sdk/client-sns');
+      client = new sns.SNSClient({});
+    }
+    return { sns, client };
+  }
+  return {
+    async publish({ subject, message, attributes }) {
+      const sdk = load();
+      const result = await sdk.client.send(
+        new sdk.sns.PublishCommand({
+          TopicArn: topicArn,
+          Subject: subject,
+          Message: message,
+          MessageAttributes: Object.fromEntries(
+            Object.entries(attributes || {}).map(([name, value]) => [
+              name,
+              { DataType: 'String', StringValue: String(value) },
+            ]),
+          ),
+        }),
+      );
+      return { messageId: result.MessageId };
+    },
+  };
+}
+
 // Lambda entry point. Built once per container; env vars come from
 // template.yaml (secret is a NoEcho deploy parameter, never committed).
 let cachedHandler = null;
@@ -850,6 +972,7 @@ async function lambdaHandler(event) {
     cachedHandler = createHandler({
       store: createDynamoStore(process.env.TABLE_NAME),
       photoStore: createS3PhotoStore(process.env.PHOTO_BUCKET),
+      notifier: createSnsNotifier(process.env.MANAGER_TOPIC_ARN),
       secret: process.env.STRATA_SECRET,
       managerSecret: process.env.MANAGER_SECRET,
     });
@@ -857,11 +980,26 @@ async function lambdaHandler(event) {
   return cachedHandler(event);
 }
 
+let cachedDigestHandler = null;
+async function lambdaDigestHandler() {
+  if (!cachedDigestHandler) {
+    cachedDigestHandler = createDigestHandler({
+      store: createDynamoStore(process.env.TABLE_NAME),
+      notifier: createSnsNotifier(process.env.MANAGER_TOPIC_ARN),
+      buildingIds: process.env.DIGEST_BUILDING_IDS,
+    });
+  }
+  return cachedDigestHandler();
+}
+
 module.exports = {
   createHandler,
+  createDigestHandler,
   createDynamoStore,
   createS3PhotoStore,
+  createSnsNotifier,
   handler: lambdaHandler,
+  digestHandler: lambdaDigestHandler,
   // Exported for tests.
   secretMatches,
   encodeCursor,

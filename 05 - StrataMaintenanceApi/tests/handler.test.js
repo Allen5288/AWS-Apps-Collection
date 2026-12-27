@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { createHandler } = require('../src/handler');
+const { createHandler, createDigestHandler } = require('../src/handler');
 
 // In-memory store with the same contract as the DynamoDB one: the
 // duplicate guard decides, and a second create with an open fingerprint
@@ -104,12 +104,28 @@ function fakePhotoStore() {
   };
 }
 
+// In-memory notifier: records every publish; `failWith` makes the next
+// publish throw, to prove a notification failure cannot fail a lodgement.
+function fakeNotifier() {
+  const published = [];
+  return {
+    published,
+    failWith: null,
+    async publish(note) {
+      if (this.failWith) throw this.failWith;
+      published.push(note);
+      return { messageId: `msg-${published.length}` };
+    },
+  };
+}
+
 let seq = 0;
-function makeHandler(store = fakeStore(), photoStore = fakePhotoStore()) {
+function makeHandler(store = fakeStore(), photoStore = fakePhotoStore(), notifier = fakeNotifier()) {
   seq = 0;
   return createHandler({
     store,
     photoStore,
+    notifier,
     secret: 'test-secret-value',
     managerSecret: 'manager-secret-value',
     now: () => '2026-12-25T00:00:00.000Z',
@@ -596,4 +612,132 @@ test('photos cannot be added to a closed request; cap is enforced', async () => 
   );
   assert.equal(cancel.statusCode, 200);
   assert.equal((await slot(second.handler, req2.requestId)).statusCode, 409);
+});
+
+// --- Day 4: notifications ---
+
+test('urgent lodgement notifies immediately and says so on the response', async () => {
+  const notifier = fakeNotifier();
+  const handler = makeHandler(fakeStore(), fakePhotoStore(), notifier);
+  const res = await handler(event('POST', '/requests', { body: leak }));
+  assert.equal(res.statusCode, 201);
+  const body = JSON.parse(res.body);
+  assert.deepEqual(body.notification, {
+    channel: 'immediate',
+    status: 'sent',
+    messageId: 'msg-1',
+  });
+  assert.equal(notifier.published.length, 1);
+  assert.match(notifier.published[0].subject, /^\[URGENT\] /);
+});
+
+test('safety-flagged lodgement is labelled SAFETY', async () => {
+  const notifier = fakeNotifier();
+  const handler = makeHandler(fakeStore(), fakePhotoStore(), notifier);
+  const res = await handler(event('POST', '/requests', {
+    body: { ...leak, category: 'lift', unit: 'common', title: 'Lift stopped' },
+  }));
+  assert.equal(res.statusCode, 201);
+  assert.match(notifier.published[0].subject, /^\[SAFETY\] /);
+});
+
+test('routine lodgement queues for the digest and publishes nothing', async () => {
+  const notifier = fakeNotifier();
+  const handler = makeHandler(fakeStore(), fakePhotoStore(), notifier);
+  const res = await handler(event('POST', '/requests', {
+    body: { ...leak, category: 'cleaning', title: 'Bins overflowing', urgency: 'low' },
+  }));
+  assert.equal(res.statusCode, 201);
+  assert.deepEqual(JSON.parse(res.body).notification, {
+    channel: 'digest',
+    status: 'queued',
+  });
+  assert.equal(notifier.published.length, 0);
+});
+
+test('a failed notification never fails the lodgement', async () => {
+  const notifier = fakeNotifier();
+  notifier.failWith = Object.assign(new Error('sns down'), { name: 'ThrottlingException' });
+  const handler = makeHandler(fakeStore(), fakePhotoStore(), notifier);
+  const res = await handler(event('POST', '/requests', { body: leak }));
+  assert.equal(res.statusCode, 201);
+  assert.deepEqual(JSON.parse(res.body).notification, {
+    channel: 'immediate',
+    status: 'failed',
+  });
+  // The request really is stored: lodging it again hits the duplicate guard.
+  const again = await handler(event('POST', '/requests', { body: leak }));
+  assert.equal(again.statusCode, 409);
+});
+
+test('without a notifier, urgent lodgement reports not-configured', async () => {
+  const handler = makeHandler(fakeStore(), fakePhotoStore(), null);
+  const res = await handler(event('POST', '/requests', { body: leak }));
+  assert.equal(res.statusCode, 201);
+  assert.deepEqual(JSON.parse(res.body).notification, {
+    channel: 'immediate',
+    status: 'not-configured',
+  });
+});
+
+test('a duplicate lodgement does not notify twice', async () => {
+  const notifier = fakeNotifier();
+  const handler = makeHandler(fakeStore(), fakePhotoStore(), notifier);
+  await handler(event('POST', '/requests', { body: leak }));
+  const dup = await handler(event('POST', '/requests', { body: leak }));
+  assert.equal(dup.statusCode, 409);
+  assert.equal(notifier.published.length, 1);
+});
+
+test('digest publishes one message for routine requests across buildings', async () => {
+  const store = fakeStore();
+  const notifier = fakeNotifier();
+  const handler = makeHandler(store, fakePhotoStore(), notifier);
+  // Handler clock is 2026-12-25T00:00:00Z; digest runs 12 hours later.
+  await handler(event('POST', '/requests', {
+    body: { ...leak, category: 'cleaning', title: 'Bins overflowing', urgency: 'low' },
+  }));
+  await handler(event('POST', '/requests', {
+    body: { ...leak, buildingId: 'other-tower', category: 'lighting', title: 'Car park light out', urgency: 'normal' },
+  }));
+  await handler(event('POST', '/requests', { body: leak })); // urgent: immediate only
+  assert.equal(notifier.published.length, 1);
+
+  const digest = createDigestHandler({
+    store,
+    notifier,
+    buildingIds: 'harbour-view, other-tower',
+    now: () => '2026-12-25T12:00:00.000Z',
+  });
+  const result = await digest();
+  assert.deepEqual(result, { sent: true, count: 2, messageId: 'msg-2' });
+  assert.match(notifier.published[1].subject, /^\[Digest\] 2 routine/);
+  assert.match(notifier.published[1].message, /Bins overflowing/);
+  assert.match(notifier.published[1].message, /Car park light out/);
+  assert.doesNotMatch(notifier.published[1].message, /Burst pipe/);
+});
+
+test('digest on a quiet day sends nothing; misconfiguration throws', async () => {
+  const notifier = fakeNotifier();
+  const quiet = createDigestHandler({
+    store: fakeStore(),
+    notifier,
+    buildingIds: ['harbour-view'],
+    now: () => '2026-12-25T12:00:00.000Z',
+  });
+  assert.deepEqual(await quiet(), { sent: false, count: 0 });
+  assert.equal(notifier.published.length, 0);
+
+  const noTopic = createDigestHandler({
+    store: fakeStore(),
+    notifier: null,
+    buildingIds: ['harbour-view'],
+  });
+  await assert.rejects(() => noTopic(), /not configured/);
+  const noBuildings = createDigestHandler({
+    store: fakeStore(),
+    notifier,
+    buildingIds: '',
+  });
+  await assert.rejects(() => noBuildings(), /no digest building/);
 });

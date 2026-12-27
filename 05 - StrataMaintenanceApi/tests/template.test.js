@@ -72,3 +72,45 @@ test('runtime matches the other cases: nodejs20.x on arm64', () => {
   assert.match(template, /Runtime: nodejs20\.x/);
   assert.match(template, /- arm64/);
 });
+
+test('Day 4 topics exist; email subscription is conditional on the parameter', () => {
+  assert.match(template, /ManagerTopic:\s*\n\s*Type: AWS::SNS::Topic/);
+  assert.match(template, /AlarmTopic:\s*\n\s*Type: AWS::SNS::Topic/);
+  assert.match(template, /ManagerNotificationEmail:/);
+  assert.match(template, /HasManagerEmail: !Not \[!Equals \[!Ref ManagerNotificationEmail, ''\]\]/);
+  assert.equal((template.match(/Condition: HasManagerEmail/g) || []).length, 2);
+  assert.match(template, /MANAGER_TOPIC_ARN: !Ref ManagerTopic/);
+});
+
+test('publish is scoped to the manager topic only, for both functions', () => {
+  assert.equal((template.match(/sns:Publish/g) || []).length, 3); // 2 function policies + alarm topic policy
+  assert.equal(
+    (template.match(/Sid: OwnManagerTopicOnly[\s\S]*?Resource: !Ref ManagerTopic/g) || []).length,
+    2,
+  );
+});
+
+test('digest function is scheduled daily, read-only on the table, no secrets', () => {
+  assert.match(template, /DigestFunction:/);
+  assert.match(template, /Handler: handler\.digestHandler/);
+  assert.match(template, /Schedule: cron\(0 21 \* \* \? \*\)/);
+  assert.match(template, /DIGEST_BUILDING_IDS: !Ref DigestBuildingIds/);
+  const digest = template.slice(template.indexOf('DigestFunction:'));
+  const digestBlock = digest.slice(0, digest.indexOf('Api5xxAlarm:'));
+  assert.match(digestBlock, /dynamodb:Query/);
+  assert.doesNotMatch(digestBlock, /dynamodb:(Put|Update|Delete)Item/);
+  assert.doesNotMatch(digestBlock, /SECRET/);
+  assert.doesNotMatch(digestBlock, /PHOTO_BUCKET/);
+});
+
+test('alarms watch API 5xx and both functions errors, to the alarm topic', () => {
+  assert.match(template, /Namespace: AWS\/ApiGateway\s*\n\s*MetricName: 5xx/);
+  assert.match(template, /Name: ApiId\s*\n\s*Value: !Ref RequestsApi/);
+  assert.equal((template.match(/MetricName: Errors/g) || []).length, 2);
+  assert.match(template, /Value: !Ref RequestsFunction/);
+  assert.match(template, /Value: !Ref DigestFunction/);
+  assert.equal((template.match(/AlarmActions:\s*\n\s*- !Ref AlarmTopic/g) || []).length, 3);
+  assert.equal((template.match(/TreatMissingData: notBreaching/g) || []).length, 3);
+  // CloudWatch needs explicit permission to publish to the alarm topic.
+  assert.match(template, /Principal:\s*\n\s*Service: cloudwatch\.amazonaws\.com/);
+});

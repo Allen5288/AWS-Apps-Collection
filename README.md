@@ -160,10 +160,10 @@ The same supplier invoice arriving by email and through a portal is how small bu
 
 ### 05 - Strata Maintenance API
 
-**Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon DynamoDB, Amazon S3
+**Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon DynamoDB, Amazon S3, Amazon SNS, Amazon CloudWatch, Amazon EventBridge
 **Architecture**: Residents lodge maintenance requests for a strata building; Lambda validates each one, derives urgency from the category, and records it in DynamoDB exactly once while it is open, so the manager triages one trustworthy queue
 
-The expensive strata failures are quiet ones: a burst pipe filed as "low" because the resident was being polite, the same leak lodged three times and sent to three plumbers, a safety fault buried under cleaning requests. This case builds the intake so those cannot happen quietly. **Day 3 of 5 — intake, read side, status workflow and photo upload slots, not deployed.**
+The expensive strata failures are quiet ones: a burst pipe filed as "low" because the resident was being polite, the same leak lodged three times and sent to three plumbers, a safety fault buried under cleaning requests. This case builds the intake so those cannot happen quietly. **Day 4 of 5 — intake, read side, status workflow, photo upload slots, notifications and alarms, not deployed.**
 
 **Key Features**:
 
@@ -174,15 +174,20 @@ The expensive strata failures are quiet ones: a burst pipe filed as "low" becaus
 - Status workflow (Day 2): `PATCH /requests/{id}/status` (manager credential only; resident credential gets `403`) moves `lodged -> triaged -> scheduled -> in-progress -> completed` or `cancelled`, one guarded step at a time — illegal moves and stale views are `409` with `allowedTransitions`, scheduling needs a future time, closing needs a note, and every move appends to the request history
 - Conditional updates stop two managers overwriting each other; completing/cancelling deletes the duplicate guard in the same transaction, so a recurring fault can be lodged again
 - Photo upload slots (Day 3): resident declares image type + exact size, gets a 15-minute presigned PUT to a private S3 bucket under a server-chosen key; the photo is only shown after the confirm step verifies the landed object matches the declaration (mismatch is `422` and the object is deleted), and the manager downloads via a 5-minute presigned GET
-- Least-privilege function policy (own table only, no Scan; own bucket `buildings/*` prefix only, no ListBucket), per-role secret header auth as `NoEcho` parameters, API throttling, 14-day access logs with no request body
-- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (54 tests)
-- Planned: Day 4 notifications/alarms, Day 5 operations/cost/close
+- Notifications and alarms (Day 4): safety-flagged and urgent requests publish to the manager SNS topic on lodgement (a publish failure never fails the lodgement — it is reported on the `201`), routine requests batch into a scheduled daily digest (second function, 24-hour window, quiet days send nothing), and CloudWatch alarms on API 5xx and both functions' errors go to a separate alarm topic; messages carry no resident name, email or description
+- Least-privilege function policies (own table only, no Scan; own bucket `buildings/*` prefix only, no ListBucket; publish to the manager topic only; the digest function is Query + Publish and never sees the role secrets), per-role secret header auth as `NoEcho` parameters, API throttling, 14-day access logs with no request body
+- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (74 tests)
+- Planned: Day 5 operations/cost/close
 
 **AWS Services Used**:
 
 - API Gateway (HTTP API)
 - AWS Lambda (Compute)
 - Amazon DynamoDB (Maintenance requests + duplicate guards)
+- Amazon S3 (Private photo bucket, presigned upload/download)
+- Amazon SNS (Immediate manager notifications, daily digest, alarm topic)
+- Amazon CloudWatch (API 5xx and function-error alarms)
+- Amazon EventBridge (Daily digest schedule)
 
 [📖 View Project Details](./05%20-%20StrataMaintenanceApi/README.md)
 
@@ -214,7 +219,7 @@ This collection demonstrates the following AWS services:
 |---------|---------|----------|
 | AWS Lambda | Serverless compute | All projects |
 | Amazon DynamoDB | NoSQL database | 00 - Async User Register API, 03 - Order Webhook API, 04 - Invoice Inbox API, 05 - Strata Maintenance API |
-| Amazon SNS | Pub/Sub messaging | 00 - Async User Register API |
+| Amazon SNS | Pub/Sub messaging | 00 - Async User Register API, 05 - Strata Maintenance API |
 | Amazon SQS | Message queuing | 00 - Async User Register API, 03 - Order Webhook API |
 | API Gateway | HTTP/WebSocket APIs | All projects |
 | Amazon S3 | Object storage | 01 - Social Post App, 04 - Invoice Inbox API, 05 - Strata Maintenance API |
