@@ -115,3 +115,15 @@ test('alarms watch API 5xx and both functions errors, to the alarm topic', () =>
   // CloudWatch needs explicit permission to publish to the alarm topic.
   assert.match(template, /Principal:\s*\n\s*Service: cloudwatch\.amazonaws\.com/);
 });
+
+test('Day 5 retention: table TTL on the closing stamp, photos expire at 730 days', () => {
+  assert.match(template, /TimeToLiveSpecification:\s*\n\s*AttributeName: retentionExpiresAt\s*\n\s*Enabled: true/);
+  assert.match(template, /Id: expire-photos-after-two-years/);
+  assert.match(template, /Prefix: buildings\/\s*\n\s*ExpirationInDays: 730/);
+  assert.match(template, /ExpiredObjectDeleteMarker: true/);
+});
+
+test('Day 5 teardown safety: table and bucket are retained on stack deletion', () => {
+  assert.equal((template.match(/DeletionPolicy: Retain/g) || []).length, 2);
+  assert.equal((template.match(/UpdateReplacePolicy: Retain/g) || []).length, 2);
+});

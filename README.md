@@ -163,7 +163,7 @@ The same supplier invoice arriving by email and through a portal is how small bu
 **Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon DynamoDB, Amazon S3, Amazon SNS, Amazon CloudWatch, Amazon EventBridge
 **Architecture**: Residents lodge maintenance requests for a strata building; Lambda validates each one, derives urgency from the category, and records it in DynamoDB exactly once while it is open, so the manager triages one trustworthy queue
 
-The expensive strata failures are quiet ones: a burst pipe filed as "low" because the resident was being polite, the same leak lodged three times and sent to three plumbers, a safety fault buried under cleaning requests. This case builds the intake so those cannot happen quietly. **Day 4 of 5 — intake, read side, status workflow, photo upload slots, notifications and alarms, not deployed.**
+The expensive strata failures are quiet ones: a burst pipe filed as "low" because the resident was being polite, the same leak lodged three times and sent to three plumbers, a safety fault buried under cleaning requests. This case builds the intake so those cannot happen quietly. **Day 5 of 5 — case complete: intake, read side, status workflow, photo upload slots, notifications, alarms, retention and an operations runbook, not deployed.**
 
 **Key Features**:
 
@@ -175,9 +175,9 @@ The expensive strata failures are quiet ones: a burst pipe filed as "low" becaus
 - Conditional updates stop two managers overwriting each other; completing/cancelling deletes the duplicate guard in the same transaction, so a recurring fault can be lodged again
 - Photo upload slots (Day 3): resident declares image type + exact size, gets a 15-minute presigned PUT to a private S3 bucket under a server-chosen key; the photo is only shown after the confirm step verifies the landed object matches the declaration (mismatch is `422` and the object is deleted), and the manager downloads via a 5-minute presigned GET
 - Notifications and alarms (Day 4): safety-flagged and urgent requests publish to the manager SNS topic on lodgement (a publish failure never fails the lodgement — it is reported on the `201`), routine requests batch into a scheduled daily digest (second function, 24-hour window, quiet days send nothing), and CloudWatch alarms on API 5xx and both functions' errors go to a separate alarm topic; messages carry no resident name, email or description
+- Operations and close (Day 5): completed/cancelled requests expire two years after closing via DynamoDB TTL (stamped in the same conditional write; open requests carry no expiry, so TTL cannot delete an open job), photos expire 730 days after upload via S3 lifecycle, and the table/bucket are retained on stack deletion with a dry-run-by-default cleanup script; `OPERATIONS.md` holds the first-deploy checklist, alarm response, secret rotation and a cost model on labelled assumptions (under about $0.50/month at one-building scale, dominated by the three alarms)
 - Least-privilege function policies (own table only, no Scan; own bucket `buildings/*` prefix only, no ListBucket; publish to the manager topic only; the digest function is Query + Publish and never sees the role secrets), per-role secret header auth as `NoEcho` parameters, API throttling, 14-day access logs with no request body
-- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (74 tests)
-- Planned: Day 5 operations/cost/close
+- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (88 tests)
 
 **AWS Services Used**:
 
