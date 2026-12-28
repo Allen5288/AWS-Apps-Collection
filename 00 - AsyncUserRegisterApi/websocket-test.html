@@ -235,17 +235,19 @@
             messageElement.className = `message ${type}`;
             
             const timestamp = new Date().toLocaleTimeString();
-            messageElement.innerHTML = `
-                <div class="message-meta">${timestamp}</div>
-                <div>${content}</div>
-            `;
+            const metaElement = document.createElement('div');
+            metaElement.className = 'message-meta';
+            metaElement.textContent = timestamp;
+            const contentElement = document.createElement('div');
+            contentElement.textContent = String(content);
+            messageElement.append(metaElement, contentElement);
             
             messagesContainer.appendChild(messageElement);
             messagesContainer.scrollTop = messagesContainer.scrollHeight;
         }
 
         function clearMessages() {
-            document.getElementById('messages').innerHTML = '';
+            document.getElementById('messages').replaceChildren();
         }
 
         // Initialize buttons state

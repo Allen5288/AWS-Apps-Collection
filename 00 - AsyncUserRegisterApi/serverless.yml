@@ -233,6 +233,9 @@ resources:
         KeySchema:
           - AttributeName: connectionId
             KeyType: HASH
+        TimeToLiveSpecification:
+          AttributeName: ttl
+          Enabled: true
 
     # SNS Topics
     UserRegistrationTopic:

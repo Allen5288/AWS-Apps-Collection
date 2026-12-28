@@ -29,7 +29,7 @@ export class WebSocketService {
       console.error(`Failed to send message to connection ${connectionId}:`, error);
       
       // If connection is stale, remove it
-      if (error.statusCode === 410) {
+      if (error?.$metadata?.httpStatusCode === 410 || error?.name === 'GoneException' || error?.statusCode === 410) {
         await dynamoDBService.removeConnection(connectionId);
       }
       
@@ -45,7 +45,7 @@ export class WebSocketService {
         this.sendMessageToConnection(connection.connectionId, message)
       );
 
-      await Promise.all(promises);
+      await Promise.allSettled(promises);
     } catch (error) {
       console.error(`Failed to broadcast to board ${boardId}:`, error);
     }
