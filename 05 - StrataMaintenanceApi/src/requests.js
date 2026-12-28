@@ -39,6 +39,8 @@ const SAFETY_CATEGORIES = new Set(['electrical', 'lift']);
 const URGENCIES = ['low', 'normal', 'high', 'urgent'];
 const URGENCY_RANK = { low: 0, normal: 1, high: 2, urgent: 3 };
 
+const { retentionExpiresAt, retentionExpiresAtIso } = require('./retention');
+
 const INITIAL_STATUS = 'lodged';
 const OPEN_STATUSES = ['lodged', 'triaged', 'scheduled', 'in-progress'];
 const TERMINAL_STATUSES = ['completed', 'cancelled'];
@@ -443,6 +445,14 @@ function applyTransition(item, value, at, byRole) {
   if (value.scheduledFor) updated.scheduledFor = value.scheduledFor;
   if (value.toStatus === 'completed') updated.completedAt = at;
   if (value.toStatus === 'cancelled') updated.cancelledAt = at;
+  // Day 5 retention: closing starts the two-year clock. The expiry is
+  // stamped in the same conditional write as the status change, so a
+  // closed request can never exist without its deletion date, and an
+  // open request never carries one.
+  if (isTerminal(value.toStatus)) {
+    const expiresAt = retentionExpiresAt(at);
+    if (expiresAt !== null) updated.retentionExpiresAt = expiresAt;
+  }
   return updated;
 }
 
@@ -472,6 +482,8 @@ function toPublicRequest(item) {
   if (item.scheduledFor) out.scheduledFor = item.scheduledFor;
   if (item.completedAt) out.completedAt = item.completedAt;
   if (item.cancelledAt) out.cancelledAt = item.cancelledAt;
+  const retention = retentionExpiresAtIso(item);
+  if (retention) out.retentionExpiresAt = retention;
   out.history = parseHistory(item);
   out.allowedTransitions = allowedTransitions(item.status);
   return out;

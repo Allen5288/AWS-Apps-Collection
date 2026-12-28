@@ -585,14 +585,19 @@ function createHandler({ store, photoStore, notifier, secret, managerSecret, now
 }
 
 // Real store. SDK required lazily so importing this file in tests never
-// touches AWS. Marshalling is hand-rolled for the flat string/boolean
-// items this case stores — no extra dependency, and the stored shape is
-// visible in one place.
+// touches AWS. Marshalling is hand-rolled for the flat
+// string/boolean/number items this case stores — no extra dependency,
+// and the stored shape is visible in one place. The one number is
+// retentionExpiresAt (Day 5): DynamoDB TTL only accepts a Number
+// attribute holding epoch seconds.
 function marshall(item) {
   const out = {};
   for (const [key, value] of Object.entries(item)) {
     if (typeof value === 'string') out[key] = { S: value };
     else if (typeof value === 'boolean') out[key] = { BOOL: value };
+    else if (typeof value === 'number' && Number.isFinite(value)) {
+      out[key] = { N: String(value) };
+    }
   }
   return out;
 }
@@ -603,6 +608,7 @@ function unmarshall(attributes) {
   for (const [key, value] of Object.entries(attributes)) {
     if (value.S !== undefined) out[key] = value.S;
     else if (value.BOOL !== undefined) out[key] = value.BOOL;
+    else if (value.N !== undefined) out[key] = Number(value.N);
   }
   return out;
 }
@@ -706,7 +712,7 @@ function createDynamoStore(tableName) {
         ':expectedUpdatedAt': expectedUpdatedAt,
       };
       for (const field of ['assignedTo', 'scheduledFor', 'completedAt',
-        'cancelledAt']) {
+        'cancelledAt', 'retentionExpiresAt']) {
         if (updated[field]) {
           sets.push(`${field} = :${field}`);
           values[`:${field}`] = updated[field];
