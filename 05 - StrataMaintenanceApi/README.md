@@ -6,9 +6,9 @@ them. The expensive failures are quiet ones: a burst pipe filed as "low"
 because the resident was being polite, the same leak lodged three times
 by three neighbours and sent to three plumbers, a safety fault sitting
 under a pile of cleaning requests. This case builds the intake so those
-cannot happen quietly. **Day 4 of 5 — intake, read side, status
-workflow, photo upload slots, notifications and alarms. Not
-deployed.**
+cannot happen quietly. **Day 5 of 5 — case complete: intake, read
+side, status workflow, photo upload slots, notifications, alarms,
+retention and an operations runbook. Not deployed.**
 
 ## What this is for
 
@@ -32,15 +32,18 @@ and phone messages — without running a server.
   request so residents attach a photo of the fault straight to a
   private S3 bucket, with landed-file verification before the photo
   is shown to the manager, and a manager-only presigned download.
-- **Day 4 (this commit):** notifications and alarms — safety-flagged
+- **Day 4:** notifications and alarms — safety-flagged
   and urgent requests notify the manager immediately (SNS), routine
   ones batch into a daily digest; CloudWatch alarms for API 5xx and
   function errors.
-- **Day 5:** operations and close — runbook, retention for completed
-  requests, cost model with labelled assumptions, cleanup script,
-  first-deploy checklist.
+- **Day 5 (this commit):** operations and close — two-year retention
+  for closed requests (DynamoDB TTL) and photos (S3 lifecycle),
+  retained table/bucket with a dry-run cleanup script, and
+  [OPERATIONS.md](OPERATIONS.md): first-deploy checklist, alarm
+  response, secret rotation, cost model with labelled assumptions,
+  teardown.
 
-## Architecture (Day 4)
+## Architecture (Day 5, complete)
 
 ```
 Resident app / portal                 Manager triage view
@@ -81,6 +84,11 @@ Digest Lambda (same code, handler.digestHandler, concurrency 1)
 
 CloudWatch alarms (API 5xx, both functions' errors)
       +--> SNS alarm topic -> manager email
+
+Retention: closed request --2 years--> DynamoDB TTL deletes the item
+           photo object   --2 years--> S3 lifecycle expires it
+Teardown:  scripts/cleanup.js (dry-run default; table + bucket are
+           retained on stack deletion and removed explicitly)
 ```
 
 ## Rules that matter
@@ -211,6 +219,23 @@ CloudWatch alarms (API 5xx, both functions' errors)
   With no email supplied the topics exist with no subscriber —
   notifications publish to nobody, which is a deploy-time choice,
   not a code path.
+- **Closed records expire; open ones cannot.** Completing or
+  cancelling stamps `retentionExpiresAt` two years after closing, in
+  the same conditional write as the status change, and DynamoDB TTL
+  deletes the item after that (eventually — typically within
+  48 hours, not on the exact day). Open requests and duplicate
+  guards carry no expiry attribute, so TTL can only ever delete a
+  closed request. Photos expire by S3 lifecycle 730 days after
+  upload — a slightly different clock, so a job open for months can
+  lose its photos before its record. Two years is a policy choice
+  for this case (`src/retention.js`), to confirm with the owners
+  corporation before a real deploy, not a legal claim.
+- **Teardown cannot silently destroy records.** The table and photo
+  bucket are retained when the stack is deleted;
+  `scripts/cleanup.js` removes everything in order — empty the
+  bucket including versions, delete the stack, delete the retained
+  table and bucket — dry-run by default, and it refuses stack names
+  that do not look like this case.
 
 ## API
 
@@ -314,7 +339,7 @@ sizeBytes, verifiedAt }]` — never the S3 key.
 No dependencies; the AWS SDK v3 bundled with the Lambda runtime is
 required lazily, only when the real DynamoDB/S3/SNS stores are built,
 so the rules and handlers run offline against in-memory fakes
-(74 tests):
+(88 tests):
 
 ```sh
 npm test
@@ -323,9 +348,13 @@ npm test
 ## Deploy (not done yet)
 
 This stack has **not** been deployed: no live endpoint, no real
-DynamoDB, S3, SNS or API Gateway calls, no alarm has ever fired, and
-the template has text-level checks only (no `sam validate` against an
-account yet). When it is time:
+DynamoDB, S3, SNS or API Gateway calls, no alarm has ever fired, no
+TTL deletion or lifecycle expiry has happened, and the template has
+text-level checks only (no `sam validate` against an account yet).
+[OPERATIONS.md](OPERATIONS.md) holds the first-deploy checklist,
+smoke tests, alarm response, retention and rotation procedures, the
+cost model (under about $0.50/month at one-building scale, on
+labelled assumptions) and teardown. The short version:
 
 ```sh
 sam build
@@ -338,7 +367,7 @@ sam deploy --guided   # supply StrataSecret + ManagerSecret when prompted; never
 
 - Least privilege: the requests function can only `PutItem` /
   `GetItem` / `Query` / `UpdateItem` / `DeleteItem` /
-  `TransactWriteItems` on its own table — no `Scan` — plus
+  `ConditionCheckItem` on its own table — no `Scan` — plus
   `s3:PutObject` / `s3:GetObject` / `s3:DeleteObject` under
   `buildings/*` in its own photo bucket (no `ListBucket`; keys come
   from the request record, never from listing) and `sns:Publish` on
@@ -358,8 +387,8 @@ sam deploy --guided   # supply StrataSecret + ManagerSecret when prompted; never
   presigned URL is the credential — tighten `AllowedOrigins` to the
   portal origin at deploy time. A pending slot whose bytes landed
   but was never confirmed (and then pruned) leaves an unreferenced
-  object that is never shown; the Day 5 retention sweep owns
-  orphan cleanup.
+  object that is never shown; the two-year lifecycle rule removes
+  it eventually, like any other object under `buildings/`.
 - Access logs carry no request body or headers, so resident names,
   emails and fault descriptions stay out of logs. Handler error logs
   carry the error name only.
@@ -368,4 +397,20 @@ sam deploy --guided   # supply StrataSecret + ManagerSecret when prompted; never
   closer to. Still a stand-in for real identity: anyone holding the
   resident secret can lodge or read any building's requests, so this
   stays undeployed until a real authorizer (Cognito/JWT) is worth it —
-  noted for the Day 5 close-out, not silently assumed away.
+  recorded in OPERATIONS.md as an accepted limit, not silently
+  assumed away.
+
+## Case close-out
+
+Finished at 5 of 5. For the stated user — a strata manager who needs
+one trustworthy queue — the case works end to end on paper and in
+offline tests: residents lodge exactly once, urgency cannot be
+understated by politeness, the manager moves jobs through a guarded
+workflow with history, photos are verified before they are shown,
+urgent jobs interrupt while routine ones batch, failures alarm on
+their own channel, and closed records expire instead of accumulating
+personal data forever. What it deliberately is not: deployed,
+multi-tenant, or authenticated per resident. The next real step is
+not more features — it is the first deploy in OPERATIONS.md, with
+the smoke tests and the next-morning digest check, and correcting
+the runbook from what actually happens.

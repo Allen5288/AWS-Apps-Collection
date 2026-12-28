@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Strata Maintenance API (Day 4 of 5): residents lodge maintenance
+  Strata Maintenance API (Day 5 of 5, case complete): residents lodge
   requests for a strata building and the manager triages them.
   POST /requests validates the request, derives urgency from the
   category (water leak / electrical / lift are always urgent;
@@ -21,7 +21,9 @@ Description: >
   the moment they are lodged; routine requests batch into a scheduled
   daily digest from a second function. CloudWatch alarms on API 5xx
   and both functions' errors publish to a separate alarm topic.
-  Not deployed.
+  Completed/cancelled requests expire two years after closing via
+  DynamoDB TTL, photos after two years via S3 lifecycle; the table
+  and bucket are retained on stack deletion. Not deployed.
 
 Parameters:
   StrataSecret:
@@ -77,6 +79,11 @@ Globals:
 Resources:
   RequestsTable:
     Type: AWS::DynamoDB::Table
+    # Resident records: deleting or replacing the stack must not
+    # silently destroy them. scripts/cleanup.js deletes the retained
+    # table explicitly, after the stack is gone.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
@@ -95,9 +102,22 @@ Resources:
         PointInTimeRecoveryEnabled: true
       SSESpecification:
         SSEEnabled: true
+      # Day 5 retention: closing a request stamps retentionExpiresAt
+      # (epoch seconds, two years after completed/cancelled) in the
+      # same conditional write as the status change. Open requests
+      # and duplicate guards carry no such attribute, so TTL can only
+      # ever delete closed requests. TTL deletion is eventual
+      # (typically within 48 hours of expiry), not a precise timer.
+      TimeToLiveSpecification:
+        AttributeName: retentionExpiresAt
+        Enabled: true
 
   PhotoBucket:
     Type: AWS::S3::Bucket
+    # Photos of the inside of people's homes: retained on stack
+    # deletion, removed only by scripts/cleanup.js.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       # Photos of the inside of people's homes: nothing public, ever.
       # Access is only via short-lived presigned URLs the function
@@ -113,13 +133,22 @@ Resources:
               SSEAlgorithm: AES256
       VersioningConfiguration:
         Status: Enabled
-      # Current versions are evidence for the job and are never
-      # expired by lifecycle here; retention is a Day 5 decision.
-      # Superseded versions (a stray re-PUT under the same key) age
-      # out, and abandoned multipart uploads are aborted so they
-      # cannot bill quietly.
+      # Day 5 retention: current versions expire two years after
+      # upload, matching the request record's two years after
+      # closing closely enough for evidence (a job open for months
+      # loses its photos slightly before its record — noted in the
+      # README). Superseded versions age out sooner, expired delete
+      # markers are cleaned up, and abandoned multipart uploads are
+      # aborted so they cannot bill quietly. An unconfirmed pending
+      # upload that landed is just an object under buildings/, so
+      # the same two-year rule eventually removes orphans too.
       LifecycleConfiguration:
         Rules:
+          - Id: expire-photos-after-two-years
+            Status: Enabled
+            Prefix: buildings/
+            ExpirationInDays: 730
+            ExpiredObjectDeleteMarker: true
           - Id: expire-noncurrent-versions
             Status: Enabled
             NoncurrentVersionExpiration:
