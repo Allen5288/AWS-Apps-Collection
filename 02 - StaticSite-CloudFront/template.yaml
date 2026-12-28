@@ -45,10 +45,10 @@ Conditions:
   # ACM certificate is attached, so the domain only switches on when both
   # are set. Setting DomainName without CertificateArn is a no-op, not a
   # failed deploy.
-  UseCustomDomain: !And [HasDomain, HasCertificate]
+  UseCustomDomain: !And [!Condition HasDomain, !Condition HasCertificate]
   # Only create a hosted zone when a domain is set and no existing zone id
   # was passed in.
-  CreateHostedZone: !And [HasDomain, !Equals [!Ref HostedZoneId, ""]]
+  CreateHostedZone: !And [!Condition HasDomain, !Equals [!Ref HostedZoneId, ""]]
   # WAF is opt-in: only attach a web ACL when its ARN was passed in.
   HasWaf: !Not [!Equals [!Ref WafWebAclArn, ""]]
 
@@ -235,6 +235,16 @@ Resources:
             Condition:
               StringEquals:
                 AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${SiteDistribution}"
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt SiteBucket.Arn
+              - !Sub "${SiteBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
 
   # Created only when a domain is set and no existing hosted zone id was
   # passed in. The zone is named exactly the domain (e.g. a zone for

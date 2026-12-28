@@ -30,7 +30,7 @@ const MAX_DIGEST_LINES = 50;
 // truncate here instead so the cut is ours and the request id (at the
 // end of the subject) is what survives longest... it does not, so the
 // id also leads the message body.
-const MAX_SUBJECT_LENGTH = 100;
+const MAX_SUBJECT_LENGTH = 99;
 
 function notificationChannel(item) {
   return item.safetyFlag || item.urgency === 'urgent'
@@ -39,8 +39,9 @@ function notificationChannel(item) {
 }
 
 function truncateSubject(subject) {
-  if (subject.length <= MAX_SUBJECT_LENGTH) return subject;
-  return `${subject.slice(0, MAX_SUBJECT_LENGTH - 1)}…`;
+  const ascii = String(subject).replace(/[^\x20-\x7E]/g, ' ');
+  if (Buffer.byteLength(ascii, 'utf8') <= MAX_SUBJECT_LENGTH) return ascii;
+  return `${ascii.slice(0, MAX_SUBJECT_LENGTH - 3)}...`;
 }
 
 function requestLine(item) {

@@ -54,10 +54,9 @@ function json(statusCode, payload) {
 // from response timing. Lengths are compared first because
 // timingSafeEqual throws on different-length buffers.
 function secretMatches(provided, expected) {
-  if (!provided || !expected) return false;
-  const a = Buffer.from(provided);
-  const b = Buffer.from(expected);
-  if (a.length !== b.length) return false;
+  if (!expected || typeof provided !== 'string') return false;
+  const a = crypto.createHash('sha256').update(provided).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
   return crypto.timingSafeEqual(a, b);
 }
 

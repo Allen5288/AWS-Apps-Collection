@@ -234,7 +234,7 @@ Resources:
                 - dynamodb:Query
                 - dynamodb:UpdateItem
                 - dynamodb:DeleteItem
-                - dynamodb:TransactWriteItems
+                - dynamodb:ConditionCheckItem
               Resource: !GetAtt RequestsTable.Arn
             # Day 3: presigned PUT/GET and HeadObject run on the
             # function's credentials, scoped to the buildings/ prefix

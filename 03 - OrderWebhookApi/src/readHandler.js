@@ -214,17 +214,26 @@ function createReadHandler({ store, webhookSecret, now = () => new Date() }) {
       return json(401, { error: 'unauthorised' });
     }
     const method = event.requestContext?.http?.method || event.httpMethod || '';
-    const path = event.rawPath || event.path || '';
+    let path = event.rawPath || event.path || '';
+    const stage = event.requestContext?.stage;
+    if (stage && stage !== '$default' && path.startsWith(`/${stage}/`)) {
+      path = path.slice(stage.length + 1);
+    }
     const query = event.queryStringParameters || {};
     const orderMatch = path.match(/^\/orders\/([^/]+)$/);
     const statusMatch = path.match(/^\/orders\/([^/]+)\/status$/);
 
-    if (method === 'GET' && path === '/orders') return listOrders(query);
-    if (method === 'GET' && orderMatch) {
-      return getOrder(query.shopId, decodeURIComponent(orderMatch[1]));
-    }
-    if (method === 'PATCH' && statusMatch) {
-      return updateStatus(event, query.shopId, decodeURIComponent(statusMatch[1]));
+    try {
+      if (method === 'GET' && path === '/orders') return listOrders(query);
+      if (method === 'GET' && orderMatch) {
+        return getOrder(query.shopId, decodeURIComponent(orderMatch[1]));
+      }
+      if (method === 'PATCH' && statusMatch) {
+        return updateStatus(event, query.shopId, decodeURIComponent(statusMatch[1]));
+      }
+    } catch (err) {
+      if (err instanceof URIError) return json(400, { error: 'malformed path encoding' });
+      throw err;
     }
     return json(404, { error: 'route not found' });
   };

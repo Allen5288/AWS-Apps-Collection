@@ -30,7 +30,8 @@ test('both role secrets are NoEcho parameters, never literals', () => {
 });
 
 test('function policy is own-table only, no Scan; Update/Delete for Day 2', () => {
-  assert.match(template, /dynamodb:TransactWriteItems/);
+  assert.match(template, /dynamodb:ConditionCheckItem/);
+  assert.doesNotMatch(template, /dynamodb:TransactWriteItems/);
   assert.match(template, /Resource: !GetAtt RequestsTable\.Arn/);
   assert.doesNotMatch(template, /dynamodb:Scan/);
   assert.match(template, /dynamodb:UpdateItem/);

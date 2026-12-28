@@ -2,6 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <meta name="description" content="Interactive AWS serverless architecture showcase by Allen Xie — Async User Register API (API Gateway, Lambda, DynamoDB, SNS/SQS, WebSocket) and Social Post S3 + SigV4 Presigned Upload Pipeline.">
@@ -345,7 +348,7 @@
       <a href="#compare">Multi-Cloud</a>
     </nav>
     <div class="top-actions">
-      <a class="btn dark sm" href="https://github.com/Allen5288/AWS-Apps-Collection" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      <a class="btn dark sm" href="https://github.com/Allen5288/AWS-Apps-Collection" target="_blank" rel="noopener noreferrer">GitHub Repo ↗</a>
     </div>
   </div>
 </header>
@@ -662,7 +665,7 @@
         <h2 class="serif" style="margin:0;font-size:26px">Adding tomorrow’s AWS daily case</h2>
         <p>This showcase reads its directory from a single <span class="mono">PROJECTS</span> array inside <span class="mono">docs/index.html</span>. Add your new folder in Git, append one object to <span class="mono">PROJECTS</span>, and push to update GitHub Pages automatically.</p>
       </div>
-      <a class="btn primary" href="https://github.com/Allen5288/AWS-Apps-Collection" target="_blank" rel="noopener">Browse AWS Codebase ↗</a>
+      <a class="btn primary" href="https://github.com/Allen5288/AWS-Apps-Collection" target="_blank" rel="noopener noreferrer">Browse AWS Codebase ↗</a>
     </div>
   </section>
 </main>
@@ -673,7 +676,7 @@
       <strong id="lbTitle">Screenshot</strong>
       <button class="btn sm" type="button" id="lbClose">Close ✕</button>
     </div>
-    <img id="lbImg" src="" alt="">
+    <img id="lbImg" alt="">
   </div>
 </div>
 
@@ -691,7 +694,7 @@
       <a href="https://allen5288.github.io/React-Apps-Collection/">React</a>
       <a href="https://allen5288.github.io/Devops-Apps-Collection/">DevOps</a>
     </div>
-    <div>Built by <strong>Allen Xie</strong> (Sydney, Australia) · Source code at <a href="https://github.com/Allen5288/AWS-Apps-Collection" target="_blank" rel="noopener">github.com/Allen5288/AWS-Apps-Collection</a></div>
+    <div>Built by <strong>Allen Xie</strong> (Sydney, Australia) · Source code at <a href="https://github.com/Allen5288/AWS-Apps-Collection" target="_blank" rel="noopener noreferrer">github.com/Allen5288/AWS-Apps-Collection</a></div>
   </div>
 </footer>
 
@@ -711,13 +714,57 @@ const PROJECTS = [
   {
     id: "s3-social-upload",
     category: "storage",
-    badge: "Active Daily Case (Day 2/5)",
-    badgeClass: "aws",
+    badge: "Complete · 5/5 Days",
+    badgeClass: "live",
     title: "01 · Social Post App — S3 Presigned POST & SigV4 Signer",
     summary: "Express + Lambda backend for direct browser-to-S3 image uploads: enforces MIME (JPEG/PNG/WebP) and 5 MB policy bounds, generates collision-safe keys, and computes AWS Signature Version 4 HMAC-SHA256 signatures with zero extra SDK dependencies.",
     stack: ["Node.js", "Express", "AWS S3", "SigV4 HMAC-SHA256", "JWT", "MongoDB"],
     path: "01 - SocialPostAppSampleStructure - S3Lambda/",
     labTarget: "s3"
+  },
+  {
+    id: "static-site-cloudfront",
+    category: "storage",
+    badge: "Complete · SAM Template",
+    badgeClass: "live",
+    title: "02 · Static Site Hosting — S3 + CloudFront OAC",
+    summary: "Private S3 bucket with Origin Access Control, TLS-only bucket policy, CloudFront HTTPS redirect, content-hashed assets, optional ACM/Route 53 custom domain, and separate access-log bucket.",
+    stack: ["SAM", "S3 OAC", "CloudFront", "Route 53", "Node Test"],
+    path: "02 - StaticSite-CloudFront/",
+    labTarget: "s3"
+  },
+  {
+    id: "order-webhook-api",
+    category: "event-driven",
+    badge: "Complete · Webhook + DLQ",
+    badgeClass: "live",
+    title: "03 · Order Webhook API — Idempotent Ingestion & Status Workflow",
+    summary: "Shared-secret authenticated webhook receiver with constant-time SHA-256 comparison, stage-prefix aware routing, DynamoDB conditional writes, and status transition guards.",
+    stack: ["Node.js", "API Gateway", "Lambda", "DynamoDB", "SQS"],
+    path: "03 - OrderWebhookApi/",
+    labTarget: "async"
+  },
+  {
+    id: "invoice-inbox-api",
+    category: "event-driven",
+    badge: "Complete · Textract Pipeline",
+    badgeClass: "live",
+    title: "04 · Invoice Inbox API — Presigned Upload & Async Extraction",
+    summary: "Multi-function SAM pipeline using presigned S3 PUT slots, conditional duplicate guards, SQS fan-out to a Textract extraction worker, and least-privilege IAM policies.",
+    stack: ["Node.js", "SAM", "S3", "SQS", "Textract", "DynamoDB"],
+    path: "04 - InvoiceInboxApi/",
+    labTarget: "s3"
+  },
+  {
+    id: "strata-maintenance-api",
+    category: "event-driven",
+    badge: "Complete · Triage + Digests",
+    badgeClass: "live",
+    title: "05 · Strata Maintenance API — Role-Scoped Triage & SNS Notifications",
+    summary: "Maintenance request intake with resident/manager secret separation, urgency derivation, presigned photo verification, immediate safety alerts, and scheduled daily SNS digests.",
+    stack: ["Node.js", "SAM", "DynamoDB", "S3", "SNS"],
+    path: "05 - StrataMaintenanceApi/",
+    labTarget: "async"
   }
 ];
 
@@ -759,7 +806,7 @@ function renderProjects() {
       <div class="path">${esc(p.path)}</div>
       <div class="card-foot">
         <button class="btn primary sm" type="button" data-open-lab="${esc(p.labTarget)}">Try Architecture Lab ↓</button>
-        <a class="btn sm" href="https://github.com/Allen5288/AWS-Apps-Collection/tree/main/${encodeURIComponent(p.path.replace(/\/$/, ""))}" target="_blank" rel="noopener">Inspect Code ↗</a>
+        <a class="btn sm" href="https://github.com/Allen5288/AWS-Apps-Collection/tree/main/${encodeURIComponent(p.path.replace(/\/$/, ""))}" target="_blank" rel="noopener noreferrer">Inspect Code ↗</a>
       </div>
     </article>
   `).join("");

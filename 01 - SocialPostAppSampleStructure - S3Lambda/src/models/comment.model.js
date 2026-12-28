@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const NotFoundException = require('../exceptions/notFound.exception');
 
 const schema = new mongoose.Schema(
   {

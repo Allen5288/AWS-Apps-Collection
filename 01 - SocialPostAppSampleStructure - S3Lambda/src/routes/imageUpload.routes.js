@@ -59,6 +59,7 @@ const createImageUploadUrl = async (req, res, next) => {
       bucket,
       region: process.env.AWS_REGION || 'ap-southeast-2',
       accessKeyId: process.env.AWS_ACCESS_KEY_ID,
+      sessionToken: process.env.AWS_SESSION_TOKEN,
       userId: req.user._id,
       contentType,
       fileSizeBytes,

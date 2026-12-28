@@ -54,11 +54,10 @@ async function runCleanup({ listRecords, deleteObjectVersions, deleteRecordAndGu
   let deleted = 0;
   if (apply) {
     for (const entry of plan.deleteCandidates) {
-      // Rejected invoices have a landed file; abandoned slots should
-      // not, but deleting versions of a key that never landed is a
-      // no-op, and it also clears a stray late PUT under that key.
-      await deleteObjectVersions(entry.record);
+      // Delete the DynamoDB record with its condition check first so a
+      // status race leaves the S3 object intact instead of orphaned.
       await deleteRecordAndGuard(entry.record);
+      await deleteObjectVersions(entry.record);
       deleted += 1;
     }
     log(`deleted ${deleted} records`);
@@ -111,10 +110,10 @@ function awsSeams({ table, bucket }) {
         const objects = [...(page.Versions || []), ...(page.DeleteMarkers || [])]
           .filter((v) => v.Key === record.objectKey)
           .map((v) => ({ Key: v.Key, VersionId: v.VersionId }));
-        if (objects.length > 0) {
+        for (let i = 0; i < objects.length; i += 1000) {
           await s3.send(new DeleteObjectsCommand({
             Bucket: bucket,
-            Delete: { Objects: objects, Quiet: true },
+            Delete: { Objects: objects.slice(i, i + 1000), Quiet: true },
           }));
         }
         keyMarker = page.IsTruncated ? page.NextKeyMarker : undefined;

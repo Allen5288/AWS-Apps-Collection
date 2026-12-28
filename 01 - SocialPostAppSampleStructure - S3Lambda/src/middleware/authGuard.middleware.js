@@ -20,6 +20,7 @@ module.exports = (req, res, next) => {
     req.user = payload;
   } catch (e) {
     next(e);
+    return;
   }
   next();
 };

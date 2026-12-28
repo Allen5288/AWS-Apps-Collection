@@ -84,55 +84,58 @@ const updatePostById = async (req, res, next) => {
     const post = await Post.findByIdOrFail(req.params.id);
     checkUserOwnsPost(post, req.user._id);
 
-    const newHashtags = extractHashtags(req.body.content);
-    // compare new and old
-    await post.populate('hashtags');
-    const oldHashtags = post.hashtags.map(({ name }) => name);
-    const { addedHashTags, removedHashTags } = getHashtagsDiff(
-      oldHashtags,
-      newHashtags
-    );
+    if (typeof req.body.content === 'string') {
+      const newHashtags = extractHashtags(req.body.content);
+      // compare new and old
+      await post.populate('hashtags');
+      const oldHashtags = post.hashtags.map(({ name }) => name);
+      const { addedHashTags, removedHashTags } = getHashtagsDiff(
+        oldHashtags,
+        newHashtags
+      );
 
-    if (addedHashTags.length > 0 || removedHashTags.length > 0) {
-      const addedHashTagDocs =
-        addedHashTags.length > 0
-          ? await Promise.all(
-              addedHashTags.map((tag) =>
-                Hashtag.createOrUpdateHashtagByName(tag, post._id)
+      if (addedHashTags.length > 0 || removedHashTags.length > 0) {
+        const addedHashTagDocs =
+          addedHashTags.length > 0
+            ? await Promise.all(
+                addedHashTags.map((tag) =>
+                  Hashtag.createOrUpdateHashtagByName(tag, post._id)
+                )
               )
-            )
-          : [];
+            : [];
 
-      if (removedHashTags.length > 0) {
-        const removedHashTagIds = post.hashtags
-          .filter((tag) => removedHashTags.includes(tag.name))
+        if (removedHashTags.length > 0) {
+          const removedHashTagIds = post.hashtags
+            .filter((tag) => removedHashTags.includes(tag.name))
+            .map((tag) => tag._id);
+
+          await Hashtag.updateMany(
+            {
+              _id: { $in: removedHashTagIds },
+            },
+            {
+              $pull: {
+                recentPosts: post._id,
+              },
+              $inc: { postsCount: -1 },
+            }
+          ).exec();
+        }
+
+        // remaining = old - removed
+        const remainingHashtags = post.hashtags
+          .filter((tag) => !removedHashTags.includes(tag.name))
           .map((tag) => tag._id);
 
-        await Hashtag.updateMany(
-          {
-            _id: { $in: removedHashTagIds },
-          },
-          {
-            $pull: {
-              recentPosts: post._id,
-            },
-            $inc: { postsCount: -1 },
-          }
-        ).exec();
+        post.hashtags = [
+          ...addedHashTagDocs.map((doc) => doc._id),
+          ...remainingHashtags,
+        ];
       }
 
-      // remaining = old - removed
-      const remainingHashtags = post.hashtags
-        .filter((tag) => !removedHashTags.includes(tag.name))
-        .map((tag) => tag._id);
-
-      post.hashtags = [
-        ...addedHashTagDocs.map((doc) => doc._id),
-        ...remainingHashtags,
-      ];
+      post.content = req.body.content;
     }
 
-    post.set(req.body);
     await post.save();
     res.json({
       success: true,

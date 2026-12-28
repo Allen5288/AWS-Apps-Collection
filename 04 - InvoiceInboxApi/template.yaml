@@ -50,6 +50,7 @@ Resources:
   InvoiceBucket:
     Type: AWS::S3::Bucket
     Properties:
+      BucketName: !Sub '${AWS::StackName}-invoices-${AWS::AccountId}-${AWS::Region}'
       # Supplier invoices are financial documents: nothing public, ever.
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
@@ -137,7 +138,7 @@ Resources:
         - Statement:
             - Effect: Allow
               Action:
-                - dynamodb:TransactWriteItems
+                - dynamodb:ConditionCheckItem
                 - dynamodb:PutItem
                 - dynamodb:GetItem
                 - dynamodb:Query
@@ -197,7 +198,7 @@ Resources:
       Environment:
         Variables:
           INVOICES_TABLE: !Ref InvoicesTable
-          INVOICE_BUCKET: !Ref InvoiceBucket
+          INVOICE_BUCKET: !Sub '${AWS::StackName}-invoices-${AWS::AccountId}-${AWS::Region}'
           EXTRACTION_QUEUE_URL: !Ref ExtractionQueue
       Policies:
         - Statement:
@@ -209,7 +210,7 @@ Resources:
             - Effect: Allow
               Action:
                 - s3:GetObject
-              Resource: !Sub '${InvoiceBucket.Arn}/firms/*'
+              Resource: !Sub 'arn:aws:s3:::${AWS::StackName}-invoices-${AWS::AccountId}-${AWS::Region}/firms/*'
             # Day 4: hand verified invoices to the extraction queue.
             # Send only, this queue only — it cannot read jobs back.
             - Effect: Allow

@@ -24,7 +24,6 @@ provider:
     # README, "Deploying the image uploads"). AWS_REGION defaults
     # to ap-southeast-2, the same region as this stack.
     S3_UPLOADS_BUCKET: ${env:S3_UPLOADS_BUCKET}
-    AWS_REGION: ${env:AWS_REGION, 'ap-southeast-2'}
   iam:
     # Day 5 (2026-12-09): least-privilege S3 access for the Lambda
     # execution role, scoped to the uploads bucket's posts/ prefix.

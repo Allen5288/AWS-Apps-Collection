@@ -135,22 +135,30 @@ test('bucket has versioning on and encryption configured', () => {
   assert.equal(sse.ServerSideEncryptionByDefault.SSEAlgorithm, 'AES256');
 });
 
-test('bucket policy grants GetObject only to CloudFront OAC, never to "*"', () => {
+test('bucket policy grants GetObject only to CloudFront OAC and denies insecure transport', () => {
   const statements = policy.Properties.PolicyDocument.Statement;
-  assert.equal(statements.length, 1);
+  assert.equal(statements.length, 2);
   const stmt = statements[0];
   assert.equal(stmt.Effect, 'Allow');
   assert.equal(stmt.Action, 's3:GetObject');
-  assert.notEqual(JSON.stringify(stmt.Principal), '"*"', 'Principal must not be "*"');
+  assert.notEqual(JSON.stringify(stmt.Principal), '"*"', 'Allow Principal must not be "*"');
   assert.equal(stmt.Principal.Service, 'cloudfront.amazonaws.com');
   // The OAC gate: only requests carrying this distribution's ARN are allowed.
   assert.match(String(stmt.Condition.StringEquals['AWS:SourceArn']), /distribution/);
+  const tlsStmt = statements[1];
+  assert.equal(tlsStmt.Effect, 'Deny');
+  assert.equal(tlsStmt.Condition.Bool['aws:SecureTransport'], 'false');
 });
 
-test('no statement anywhere in the template allows public ("*") access', () => {
-  const text = TEMPLATE;
-  assert.doesNotMatch(text, /Principal:\s*"\*"/);
-  assert.doesNotMatch(text, /Principal:\s*'\*'/);
+test('no Allow statement anywhere in the template grants public ("*") access', () => {
+  for (const res of Object.values(doc.Resources || {})) {
+    const stmts = res?.Properties?.PolicyDocument?.Statement || [];
+    for (const s of stmts) {
+      if (s.Effect === 'Allow') {
+        assert.notEqual(s.Principal, '*', 'Allow statement must not use Principal "*"');
+      }
+    }
+  }
 });
 
 test('Origin Access Control exists with sigv4 + always signing', () => {
@@ -226,7 +234,7 @@ test('Day 2 conditions gate the domain on domain + certificate together', () => 
   // substring assertions cannot tell apart. That inversion was live until
   // Day 5, when it was found by reading the condition against its comment.
   assert.equal(String(doc.Conditions.CreateHostedZone),
-    '!And [HasDomain, !Equals [!Ref HostedZoneId, ""]]');
+    '!And [!Condition HasDomain, !Equals [!Ref HostedZoneId, ""]]');
 });
 
 test('Day 2 distribution: aliases and cert only when domain + certificate', () => {

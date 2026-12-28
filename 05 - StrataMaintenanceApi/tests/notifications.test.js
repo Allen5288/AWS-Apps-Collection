@@ -78,8 +78,8 @@ test('subject is truncated to the SNS limit, not left to the service', () => {
     urgency: 'urgent',
     title: 'x'.repeat(200),
   }));
-  assert.ok(note.subject.length <= MAX_SUBJECT_LENGTH);
-  assert.match(note.subject, /…$/);
+  assert.ok(Buffer.byteLength(note.subject, 'utf8') <= MAX_SUBJECT_LENGTH);
+  assert.match(note.subject, /\.\.\.$/);
 });
 
 test('digest keeps routine open requests from the last 24 hours only', () => {
