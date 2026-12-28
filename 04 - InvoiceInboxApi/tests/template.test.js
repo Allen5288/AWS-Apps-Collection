@@ -29,7 +29,8 @@ test('function policies are scoped to this table and bucket, no wildcards', () =
   // resource-level permissions, so that single statement is unscoped.
   assert.equal(template.match(/Resource: '\*'/g).length, 1);
   assert.match(template, /textract:AnalyzeExpense[\s\S]*?Resource: '\*'/);
-  assert.match(template, /dynamodb:TransactWriteItems|TransactWriteItems/);
+  assert.match(template, /dynamodb:ConditionCheckItem/);
+  assert.doesNotMatch(template, /dynamodb:TransactWriteItems/);
   assert.match(template, /s3:PutObject/);
   assert.doesNotMatch(template, /s3:\*/);
   assert.doesNotMatch(template, /dynamodb:\*/);

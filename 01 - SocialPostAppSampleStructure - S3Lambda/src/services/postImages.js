@@ -64,7 +64,7 @@ const DEFAULT_REGION = 'ap-southeast-2';
 // crypto.randomUUID()). The userId segment is any run of non-slash
 // characters, the same permissiveness as the builder.
 const IMAGE_KEY_PATTERN =
-  /^posts\/[^/]+\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|jpeg|png|webp|gif)$/i;
+  /^posts\/[A-Za-z0-9_-]+\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|jpeg|png|webp|gif)$/i;
 
 // Parse an S3 key into its parts, or explain why it is not a key
 // this store accepts. Returns { ok: true, userId, uuid, extension,

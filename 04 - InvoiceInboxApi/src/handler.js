@@ -30,10 +30,11 @@ function jsonResponse(statusCode, body) {
 
 function secretMatches(provided, expected) {
   // Fail closed: a missing configured secret must never mean "allow all".
+  // Hash first so timingSafeEqual always receives equal-length digests.
   if (!expected || typeof provided !== 'string') return false;
-  const a = Buffer.from(provided);
-  const b = Buffer.from(expected);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  const a = crypto.createHash('sha256').update(provided).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
 }
 
 function headerValue(headers, name) {

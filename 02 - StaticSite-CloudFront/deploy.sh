@@ -150,10 +150,10 @@ LOG_BUCKET="$(aws cloudformation describe-stacks \
 collect_changed_paths() {
   aws s3 sync "$SITE_DIR" "s3://${BUCKET}" --delete --exclude "assets/*" \
     --dryrun --region "$REGION" \
-    | sed -n 's/^upload: .* to s3:\/\/[^\/]*\//\//p; s/^delete: s3:\/\/[^\/]*\//\//p'
+    | sed -n 's/^(dryrun) //; s/^upload: .* to s3:\/\/[^\/]*\//\//p; s/^delete: s3:\/\/[^\/]*\//\//p'
   aws s3 sync "${SITE_DIR}/assets" "s3://${BUCKET}/assets" \
     --dryrun --region "$REGION" \
-    | sed -n 's/^upload: .* to s3:\/\/[^\/]*\//\//p; s/^delete: s3:\/\/[^\/]*\//\//p'
+    | sed -n 's/^(dryrun) //; s/^upload: .* to s3:\/\/[^\/]*\//\//p; s/^delete: s3:\/\/[^\/]*\//\//p'
 }
 
 CHANGED_PATHS=()

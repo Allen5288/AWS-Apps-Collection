@@ -59,3 +59,7 @@ coverage/
 # Temporary files
 tmp/
 temp/
+
+# AWS SAM
+.aws-sam/
+samconfig.toml

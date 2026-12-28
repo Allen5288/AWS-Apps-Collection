@@ -1,5 +1,6 @@
 const Post = require('../models/post.model');
 const Comment = require('../models/comment.model');
+const ForbiddenException = require('../exceptions/forbidden.exception');
 
 const createComment = async (req, res, next) => {
   const { content, post: postId } = req.body;
@@ -21,7 +22,9 @@ const updateCommentById = async (req, res, next) => {
   try {
     const comment = await Comment.findByIdOrFail(req.params.id);
     checkUserOwnsComment(comment, req.user._id);
-    comment.set(req.body);
+    if (typeof req.body.content === 'string') {
+      comment.content = req.body.content;
+    }
     await comment.save();
     res.json({
       success: true,
@@ -44,7 +47,9 @@ const deleteCommentById = async (req, res, next) => {
   }
 };
 const getCommentsByPostId = async (req, res, next) => {
-  const { postId, page, limit } = req.query;
+  const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 20));
+  const { postId } = req.query;
   try {
     await Post.findByIdOrFail(postId);
     const comments = await Comment.find({ post: postId })

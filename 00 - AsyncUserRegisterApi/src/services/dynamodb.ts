@@ -1,5 +1,5 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, GetCommand, PutCommand, ScanCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, PutCommand, ScanCommand, QueryCommand, UpdateCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
 import { User, Board, Message, WebSocketConnection } from '../types';
 
 // Create the base DynamoDB client
@@ -118,23 +118,20 @@ export class DynamoDBService {
   async saveConnection(connection: WebSocketConnection): Promise<void> {
     const command = new PutCommand({
       TableName: this.connectionsTable,
-      Item: connection
+      Item: {
+        ...connection,
+        // Safety net: API Gateway caps a WebSocket connection at 2h, so expire leaked records
+        ttl: Math.floor(Date.now() / 1000) + 3 * 60 * 60
+      }
     });
 
     await docClient.send(command);
   }
 
   async removeConnection(connectionId: string): Promise<void> {
-    const command = new UpdateCommand({
+    const command = new DeleteCommand({
       TableName: this.connectionsTable,
-      Key: { connectionId },
-      UpdateExpression: 'SET #ttl = :ttl',
-      ExpressionAttributeNames: {
-        '#ttl': 'ttl'
-      },
-      ExpressionAttributeValues: {
-        ':ttl': Math.floor(Date.now() / 1000) + 10 // Expire in 10 seconds
-      }
+      Key: { connectionId }
     });
 
     await docClient.send(command);
@@ -168,6 +165,7 @@ export class DynamoDBService {
       TableName: this.connectionsTable,
       Key: { connectionId },
       UpdateExpression: 'SET subscribedBoards = list_append(if_not_exists(subscribedBoards, :empty_list), :boardId)',
+      ConditionExpression: 'attribute_exists(connectionId)',
       ExpressionAttributeValues: {
         ':empty_list': [],
         ':boardId': [boardId]

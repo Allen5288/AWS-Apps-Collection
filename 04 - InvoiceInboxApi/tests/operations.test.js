@@ -155,7 +155,7 @@ test('cleanup is dry-run by default: reports, deletes nothing', async () => {
   assert.ok(!seams.calls.some((c) => c.startsWith('objects:') || c.startsWith('record:')));
 });
 
-test('cleanup --apply deletes object versions before record + guard', async () => {
+test('cleanup --apply deletes record + guard before object versions', async () => {
   const seams = fakeSeams([
     record({ invoiceId: 'old-rejected', status: 'rejected', updatedAt: daysAgo(120) }),
     record({ invoiceId: 'approved-forever' }),
@@ -164,7 +164,7 @@ test('cleanup --apply deletes object versions before record + guard', async () =
   assert.equal(deleted, 1);
   assert.deepEqual(
     seams.calls.filter((c) => !c.startsWith('log:')),
-    ['objects:old-rejected', 'record:old-rejected']
+    ['record:old-rejected', 'objects:old-rejected']
   );
 });
 

@@ -92,6 +92,9 @@ function buildObjectKey(userId, contentType, randomId = crypto.randomUUID()) {
   if (!userId || typeof userId !== 'string') {
     throw new Error('userId is required');
   }
+  if (!/^[A-Za-z0-9_-]+$/.test(userId)) {
+    throw new Error('userId contains characters that are not allowed in an S3 key');
+  }
   const extension = ALLOWED_CONTENT_TYPES[contentType];
   if (!extension) {
     throw new Error(`Unsupported content type: ${contentType}`);
@@ -118,6 +121,10 @@ function buildPolicyDocument({ bucket, key, contentType, expiresAt, credential }
     conditions.push({
       'x-amz-credential': `${credential.accessKeyId}/${credential.scope}`,
     });
+  }
+  if (credential.sessionToken) {
+    // Temporary (Lambda role) credentials: S3 requires the session token
+    conditions.push({ 'x-amz-security-token': credential.sessionToken });
   }
   return {
     expiration: expiresAt.toISOString(),
@@ -161,6 +168,7 @@ function buildUpload({
   bucket,
   region = DEFAULT_REGION,
   accessKeyId,
+  sessionToken,
   userId,
   contentType,
   fileSizeBytes,
@@ -182,7 +190,7 @@ function buildUpload({
   const date = formatAmzDate(at);
   const dateStamp = date.slice(0, 8);
   const scope = `${dateStamp}/${region}/s3/aws4_request`;
-  const credential = { accessKeyId, date, scope };
+  const credential = { accessKeyId, date, scope, sessionToken };
 
   const policy = buildPolicyDocument({
     bucket,
@@ -202,6 +210,10 @@ function buildUpload({
   };
   if (accessKeyId) {
     fields['X-Amz-Credential'] = `${accessKeyId}/${scope}`;
+  }
+
+  if (sessionToken) {
+    fields['X-Amz-Security-Token'] = sessionToken;
   }
 
   let signed = false;

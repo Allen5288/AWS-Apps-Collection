@@ -3,6 +3,18 @@ const path = require('path');
 
 // __filename
 const createLogger = (filename) => {
+  // Lambda's filesystem is read-only outside /tmp, so file transports
+  // would throw there; log to the console (CloudWatch) instead.
+  const transports = [new winston.transports.Console()];
+  if (!process.env.AWS_LAMBDA_FUNCTION_NAME) {
+    transports.push(
+      new winston.transports.File({ filename: 'logs/combined.log' }),
+      new winston.transports.File({
+        level: 'error',
+        filename: 'logs/error.log',
+      })
+    );
+  }
   const logger = winston.createLogger({
     level: process.env.LOG_LEVEL || 'info',
     defaultMeta: {
@@ -23,14 +35,7 @@ const createLogger = (filename) => {
         }
       )
     ),
-    transports: [
-      new winston.transports.Console(),
-      new winston.transports.File({ filename: 'logs/combined.log' }),
-      new winston.transports.File({
-        level: 'error',
-        filename: 'logs/error.log',
-      }),
-    ],
+    transports,
   });
 
   return logger;
