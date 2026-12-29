@@ -1,0 +1,13 @@
+{
+  "name": "06-certificate-expiry-api",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Certificate expiry API (API Gateway HTTP API + Lambda + DynamoDB, SAM). Day 1 of 5: a small trade firm records licences, insurance, vehicle rego and safety certificates; reads derive days-until-expiry, a bucket and an action-required flag from each type's warning window, and duplicate records are a 409. Not deployed.",
+  "license": "ISC",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test tests/certificates.test.js tests/handler.test.js tests/template.test.js"
+  }
+}

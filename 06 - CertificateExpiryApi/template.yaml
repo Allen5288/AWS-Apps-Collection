@@ -1,0 +1,118 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Certificate Expiry API (Day 1 of 5): a small trade firm records the
+  licences, insurance, vehicle rego and safety certificates it must
+  keep current, and reads them back soonest-expiry first with a derived
+  bucket (expired / due-7 / due-30 / due-90 / current) and an
+  action-required flag based on each type's warning window. The same
+  certificate recorded twice is a 409 via a fingerprint guard written
+  in the same DynamoDB transaction. Not deployed.
+
+Parameters:
+  CertificateSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: >
+      Shared secret callers send as the x-certificate-secret header
+      (HTTP APIs do not support API keys). Passed at deploy time, never
+      committed.
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Architectures:
+      - arm64
+    MemorySize: 256
+    Timeout: 10
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref CertificatesTable
+        CERTIFICATE_SECRET: !Ref CertificateSecret
+
+Resources:
+  CertificatesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      # pk = BUSINESS#<businessId>
+      # sk = CERT#<certificateId>  |  DUP#<fingerprint> (duplicate guard)
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  CertificatesApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      # One firm's office staff is a small, known population; tight
+      # throttling blunts abuse of the shared secret.
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogs.Arn
+        # No request body, no headers: holder names and certificate
+        # numbers stay out of logs.
+        Format: >-
+          {"requestId":"$context.requestId","status":"$context.status",
+          "method":"$context.httpMethod","path":"$context.path",
+          "responseLatency":"$context.responseLatency"}
+
+  ApiAccessLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+
+  CertificatesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: handler.handler
+      Policies:
+        # Least privilege: own table only, no Scan, no Delete on Day 1.
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource: !GetAtt CertificatesTable.Arn
+      Events:
+        CreateCertificate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref CertificatesApi
+            Method: POST
+            Path: /certificates
+        ListCertificates:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref CertificatesApi
+            Method: GET
+            Path: /certificates
+        GetCertificate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref CertificatesApi
+            Method: GET
+            Path: /certificates/{certificateId}
+
+Outputs:
+  ApiUrl:
+    Description: HTTP API base URL
+    Value: !Sub 'https://${CertificatesApi}.execute-api.${AWS::Region}.amazonaws.com'
+  TableName:
+    Description: DynamoDB table holding certificate records
+    Value: !Ref CertificatesTable
