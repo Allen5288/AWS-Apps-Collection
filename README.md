@@ -193,6 +193,33 @@ The expensive strata failures are quiet ones: a burst pipe filed as "low" becaus
 
 ---
 
+### 06 - Certificate Expiry API
+
+**Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon DynamoDB
+**Architecture**: A small trade firm records every licence, insurance policy, vehicle rego and safety certificate it must keep current; Lambda stores each one exactly once in DynamoDB and reads the register back soonest-expiry first with a derived action-required flag
+
+The failure this case targets is quiet: a licence or insurance policy lapses and nobody notices until a client, insurer or site inspector asks, by which time renewing takes weeks the firm does not have. **Day 1 of 5 — register intake and read side, not deployed.**
+
+**Key Features**:
+
+- Record / list / get certificates (Day 1): `POST /certificates`, `GET /certificates?businessId=` (soonest expiry first, bucket and action-required filters, cursor pagination), `GET /certificates/{certificateId}`; another business's id answers the same `404` as an unknown id
+- Derived on every read, never stored: `daysUntilExpiry` (whole days, date-only maths), `bucket` (`expired` / `due-7` / `due-30` / `due-90` / `current`) and `actionRequired`, so the view can never go stale overnight; `asOf` previews a future day
+- Warning windows match the paper: insurance and trade licences warn 60 days out (quotes and paperwork take weeks), vehicle rego 14 days (payable same day), the rest 30 days, overridable per record with `leadDays`
+- Duplicate records are a `409`: fingerprint of business + holder + type + expiry date, record and guard written in one conditional DynamoDB transaction, and the `409` names the existing record; a renewal has a new expiry date and never collides
+- Validation reports every field error at once, unknown fields are dropped, dates must be real calendar dates, and an expiry more than 10 years out is treated as a typo; already-expired certificates can still be recorded, because that is how a lapse gets noticed
+- Least-privilege function policy (own table only, no Scan/Delete), shared-secret header auth as a `NoEcho` parameter, API throttling, 14-day access logs with no request body
+- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (28 tests)
+
+**AWS Services Used**:
+
+- API Gateway (HTTP API)
+- AWS Lambda (Compute)
+- Amazon DynamoDB (Certificate records + duplicate guards)
+
+[📖 View Project Details](./06%20-%20CertificateExpiryApi/README.md)
+
+---
+
 ## 🚀 Getting Started
 
 Each project contains its own detailed README with specific setup instructions. Generally, you'll need:
@@ -218,7 +245,7 @@ This collection demonstrates the following AWS services:
 | Service | Purpose | Projects |
 |---------|---------|----------|
 | AWS Lambda | Serverless compute | All projects |
-| Amazon DynamoDB | NoSQL database | 00 - Async User Register API, 03 - Order Webhook API, 04 - Invoice Inbox API, 05 - Strata Maintenance API |
+| Amazon DynamoDB | NoSQL database | 00 - Async User Register API, 03 - Order Webhook API, 04 - Invoice Inbox API, 05 - Strata Maintenance API, 06 - Certificate Expiry API |
 | Amazon SNS | Pub/Sub messaging | 00 - Async User Register API, 05 - Strata Maintenance API |
 | Amazon SQS | Message queuing | 00 - Async User Register API, 03 - Order Webhook API |
 | API Gateway | HTTP/WebSocket APIs | All projects |
