@@ -1,13 +1,15 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Certificate Expiry API (Day 1 of 5): a small trade firm records the
+  Certificate Expiry API (Day 2 of 5): a small trade firm records the
   licences, insurance, vehicle rego and safety certificates it must
   keep current, and reads them back soonest-expiry first with a derived
   bucket (expired / due-7 / due-30 / due-90 / current) and an
   action-required flag based on each type's warning window. The same
   certificate recorded twice is a 409 via a fingerprint guard written
-  in the same DynamoDB transaction. Not deployed.
+  in the same DynamoDB transaction. Day 2 adds the renewal workflow
+  (a renewal supersedes the old record in one transaction) and retire
+  for a holder who has left, with history kept. Not deployed.
 
 Parameters:
   CertificateSecret:
@@ -81,13 +83,20 @@ Resources:
       CodeUri: src/
       Handler: handler.handler
       Policies:
-        # Least privilege: own table only, no Scan, no Delete on Day 1.
+        # Least privilege: own table only, no Scan. UpdateItem and
+        # DeleteItem arrived on Day 2 for the transactional renewal /
+        # retire writes; the only item the code deletes is a duplicate
+        # guard, never a certificate record (history is kept). IAM
+        # cannot restrict DeleteItem to guard items, so that limit is
+        # enforced by the code and its tests, stated in the README.
         - Statement:
             - Effect: Allow
               Action:
                 - dynamodb:PutItem
                 - dynamodb:GetItem
                 - dynamodb:Query
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
               Resource: !GetAtt CertificatesTable.Arn
       Events:
         CreateCertificate:
@@ -108,6 +117,18 @@ Resources:
             ApiId: !Ref CertificatesApi
             Method: GET
             Path: /certificates/{certificateId}
+        RenewCertificate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref CertificatesApi
+            Method: POST
+            Path: /certificates/{certificateId}/renew
+        RetireCertificate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref CertificatesApi
+            Method: POST
+            Path: /certificates/{certificateId}/retire
 
 Outputs:
   ApiUrl:

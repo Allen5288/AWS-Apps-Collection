@@ -1,6 +1,6 @@
 # 06 - Certificate Expiry API
 
-**Day 1 of 5 — case in progress, not deployed.**
+**Day 2 of 5 — case in progress, not deployed.**
 
 A small trade firm (electrical, plumbing, building) runs on paper it
 rarely looks at: each worker's trade licence, public liability
@@ -53,12 +53,79 @@ Rules that keep the register trustworthy:
   API throttling, 14-day access logs with no request body, and a
   least-privilege function policy (own table only, no Scan/Delete).
 
+## 2026-12-31 — Day 2: renewal supersede and retire
+
+Day 1 could record a renewal, but the old record stayed active and
+kept warning — the register would cry wolf about paper that had
+already been replaced. Day 2 gives records a lifecycle:
+
+- `POST /certificates/{certificateId}/renew` — record the renewal of an
+  active certificate: `{ businessId, expiresOn, issuedOn?,
+  certificateNumber?, issuer?, leadDays? }`. Holder, holder type and
+  certificate type are inherited from the old record and cannot be
+  changed here (a different holder is a new certificate, not a
+  renewal). The certificate number and issuer are **not** inherited —
+  they belong to the new document, and carrying the old policy number
+  forward would silently corrupt the register. The warning window
+  (`leadDays`) does carry over unless overridden, because it is the
+  firm's preference, not a property of the paper. The new expiry must
+  be strictly later than the current one; an equal or earlier date is
+  a duplicate or a correction, never a renewal. Answers `201` with
+  both records: the new active `certificate` (with
+  `supersedesCertificateId`) and the `superseded` old one (with
+  `supersededByCertificateId` and `supersededAt`), so the chain of
+  paper is walkable in both directions.
+- `POST /certificates/{certificateId}/retire` — stop tracking a record
+  whose holder has left, vehicle is sold or paper is no longer
+  required: `{ businessId, reason? }`, where `reason` is one of
+  `holder-left`, `vehicle-sold`, `equipment-decommissioned`,
+  `no-longer-required`, `recorded-in-error`, `other`. Answers `200`
+  with the retired record (`retiredAt`, `retireReason`).
+- Both are one conditional DynamoDB transaction. A renewal writes the
+  new record and its duplicate guard, marks the old record superseded
+  only if it is still active, and removes the old guard only if it
+  still points at the old record — four writes that all land or none
+  do, so the register can never show both records active (or neither)
+  because a step failed halfway. Retire is the same shape with two
+  writes. Certificate records themselves are never deleted; history
+  is kept and stays readable by id.
+- Only an active record can be renewed or retired. A superseded or
+  retired record answers `409` naming its status (and, for superseded,
+  the record that replaced it) — renew the current record, not a
+  historical one. A renewal whose expiry duplicates another active
+  record for the same holder is also a `409` naming that record, and
+  changes nothing. Another business's id is the same `404` as an
+  unknown id, as on Day 1.
+- The list is still a work queue: `GET /certificates` now returns
+  **active records only by default**. `status=superseded`,
+  `status=retired` or `status=all` reads history; an unknown status
+  is a `400`. Superseded and retired records keep their date-derived
+  bucket for history but `actionRequired` is always `false` for them —
+  replaced paper must never warn again.
+- Removing the duplicate guard on supersede/retire means the same
+  paper can be recorded again later (a holder who rejoins) without
+  colliding with its own history. The guard only ever protects active
+  records.
+- The function policy gains `dynamodb:UpdateItem` and
+  `dynamodb:DeleteItem` (own table only, still no Scan). The only
+  item the code deletes is a duplicate guard; IAM cannot restrict
+  `DeleteItem` to guard items, so that limit is enforced by the code
+  and stated here rather than implied by the policy.
+
+Tests: 42/42 with `npm test` (14 new: renewal inheritance and
+non-inheritance, later-expiry rule, supersede chain, active-by-default
+list, duplicate-renewal atomicity, retire guard release, lifecycle
+`409`s, template routes/policy). The DynamoDB transaction is
+exercised through the in-memory fake with the same contract (all
+conditions checked before any write); the template also passes a
+local YAML parse. Not deployed, no `sam validate` against an account.
+
 ## Layout
 
 | File | Purpose |
 |---|---|
-| `src/certificates.js` | Pure rules: types, lead-day defaults, date maths, buckets, validation, fingerprint, sort |
-| `src/handler.js` | HTTP shape, secret check, DynamoDB store behind a seam (SDK required lazily) |
+| `src/certificates.js` | Pure rules: types, lead-day defaults, date maths, buckets, validation (create / renewal / retire), fingerprint, sort |
+| `src/handler.js` | HTTP shape, secret check, DynamoDB store behind a seam (SDK required lazily); renewal/retire as conditional transactions |
 | `template.yaml` | SAM: HTTP API + Lambda (Node.js 20, arm64) + DynamoDB on-demand |
 | `tests/` | `node --test` suites, no dependencies |
 
@@ -71,7 +138,7 @@ npm test
 No dependencies and no AWS account needed: the DynamoDB store is
 exercised through an in-memory fake with the same contract.
 
-## Honest limits (Day 1)
+## Honest limits (Day 2)
 
 - Not deployed. No live endpoint, no real API Gateway/DynamoDB calls,
   no `sam validate` against an account yet; the template has
@@ -82,16 +149,21 @@ exercised through an in-memory fake with the same contract.
 - List sort/filter apply per page after the business query, so a
   filtered page can be short — follow `nextCursor`. Fine at
   one-business scale (dozens of certificates).
-- Nothing sends reminders yet. Day 1 is the register; warnings are
-  Day 4.
+- Lifecycle changes are final: there is no un-retire or un-supersede.
+  Recording the same paper again creates a new active record, which
+  is the intended recovery path.
+- `DeleteItem` is granted on the whole table because IAM cannot scope
+  it to duplicate-guard items; only the code restricts deletes to
+  guards.
+- Nothing sends reminders yet. Warnings are Day 4.
 
 ## Five-day plan
 
-- **Day 1 (this commit):** register intake, duplicate guard, derived
-  expiry view, read side, SAM template.
-- **Day 2:** renewal workflow — recording a renewal supersedes the old
-  record in one transaction, plus retire/cancel for a holder who has
-  left, with history kept.
+- **Day 1:** register intake, duplicate guard, derived expiry view,
+  read side, SAM template.
+- **Day 2 (this commit):** renewal workflow — recording a renewal
+  supersedes the old record in one transaction, plus retire for a
+  holder who has left, with history kept.
 - **Day 3:** certificate document upload slots (private S3, presigned
   PUT, landed-file verification) so the paper itself is on file.
 - **Day 4:** scheduled daily check (EventBridge) that publishes only

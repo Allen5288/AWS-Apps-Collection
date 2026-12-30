@@ -29,6 +29,53 @@ function fakeStore() {
         .slice(0, limit);
       return { items, lastKey: null };
     },
+    // Same contract as the DynamoDB transaction: every condition is
+    // checked before anything is written, so a failed renewal leaves
+    // both records untouched.
+    async renewCertificate({ existing, renewal, timestamp }) {
+      const current = records.get(`${existing.businessId}|${existing.certificateId}`);
+      if (!current || current.status !== 'active') {
+        return {
+          renewed: false,
+          reason: 'not-active',
+          currentStatus: current ? current.status : 'unknown',
+        };
+      }
+      const guardKey = `${renewal.businessId}|${renewal.fingerprint}`;
+      if (guards.has(guardKey)) {
+        return {
+          renewed: false,
+          reason: 'duplicate',
+          existingCertificateId: guards.get(guardKey),
+        };
+      }
+      guards.delete(`${existing.businessId}|${existing.fingerprint}`);
+      guards.set(guardKey, renewal.certificateId);
+      records.set(`${renewal.businessId}|${renewal.certificateId}`, renewal);
+      records.set(`${existing.businessId}|${existing.certificateId}`, {
+        ...current,
+        status: 'superseded',
+        supersededByCertificateId: renewal.certificateId,
+        supersededAt: timestamp,
+        updatedAt: timestamp,
+      });
+      return { renewed: true };
+    },
+    async retireCertificate({ existing, timestamp, reason }) {
+      const current = records.get(`${existing.businessId}|${existing.certificateId}`);
+      if (!current || current.status !== 'active') {
+        return { retired: false, currentStatus: current ? current.status : 'unknown' };
+      }
+      guards.delete(`${existing.businessId}|${existing.fingerprint}`);
+      records.set(`${existing.businessId}|${existing.certificateId}`, {
+        ...current,
+        status: 'retired',
+        retiredAt: timestamp,
+        retireReason: reason,
+        updatedAt: timestamp,
+      });
+      return { retired: true };
+    },
   };
 }
 
@@ -179,4 +226,179 @@ test('list requires businessId and a sane limit', async () => {
     query: { businessId: 'x', limit: '0' },
   }));
   assert.equal(res.statusCode, 400);
+});
+
+// --- Day 2: renewal supersede + retire -------------------------------
+
+async function createOne(handler, overrides = {}) {
+  const res = await handler(event('POST /certificates', { body: { ...PAYLOAD, ...overrides } }));
+  assert.equal(res.statusCode, 201);
+  return JSON.parse(res.body).certificate;
+}
+
+test('renewal supersedes the old record and keeps the chain', async () => {
+  const handler = makeHandler();
+  await createOne(handler);
+  const res = await handler(event('POST /certificates/{certificateId}/renew', {
+    body: { businessId: 'sparkies-r-us', expiresOn: '2028-02-15', certificateNumber: 'POL-2' },
+    path: { certificateId: 'cert-1' },
+  }));
+  assert.equal(res.statusCode, 201);
+  const { certificate, superseded } = JSON.parse(res.body);
+  assert.equal(certificate.certificateId, 'cert-2');
+  assert.equal(certificate.status, 'active');
+  assert.equal(certificate.supersedesCertificateId, 'cert-1');
+  assert.equal(certificate.certificateNumber, 'POL-2');
+  assert.equal(certificate.issuer, null); // not carried from old paper
+  assert.equal(certificate.leadDays, 60); // warning window carried over
+  assert.equal(superseded.status, 'superseded');
+  assert.equal(superseded.supersededByCertificateId, 'cert-2');
+  assert.equal(superseded.actionRequired, false);
+
+  // The old record is still readable as history.
+  const old = JSON.parse((await handler(event('GET /certificates/{certificateId}', {
+    query: { businessId: 'sparkies-r-us' },
+    path: { certificateId: 'cert-1' },
+  }))).body).certificate;
+  assert.equal(old.status, 'superseded');
+  assert.equal(old.supersededByCertificateId, 'cert-2');
+});
+
+test('list shows active only by default; status=all shows history', async () => {
+  const handler = makeHandler();
+  await createOne(handler);
+  await handler(event('POST /certificates/{certificateId}/renew', {
+    body: { businessId: 'sparkies-r-us', expiresOn: '2028-02-15' },
+    path: { certificateId: 'cert-1' },
+  }));
+  const active = JSON.parse((await handler(
+    event('GET /certificates', { query: { businessId: 'sparkies-r-us' } }),
+  )).body);
+  assert.deepEqual(active.certificates.map((c) => c.certificateId), ['cert-2']);
+  const all = JSON.parse((await handler(
+    event('GET /certificates', { query: { businessId: 'sparkies-r-us', status: 'all' } }),
+  )).body);
+  assert.equal(all.certificates.length, 2);
+  const history = JSON.parse((await handler(
+    event('GET /certificates', { query: { businessId: 'sparkies-r-us', status: 'superseded' } }),
+  )).body);
+  assert.deepEqual(history.certificates.map((c) => c.certificateId), ['cert-1']);
+  const bad = await handler(
+    event('GET /certificates', { query: { businessId: 'sparkies-r-us', status: 'gone' } }),
+  );
+  assert.equal(bad.statusCode, 400);
+});
+
+test('renewing a superseded or retired record is a 409', async () => {
+  const handler = makeHandler();
+  await createOne(handler);
+  await handler(event('POST /certificates/{certificateId}/renew', {
+    body: { businessId: 'sparkies-r-us', expiresOn: '2028-02-15' },
+    path: { certificateId: 'cert-1' },
+  }));
+  const again = await handler(event('POST /certificates/{certificateId}/renew', {
+    body: { businessId: 'sparkies-r-us', expiresOn: '2029-02-15' },
+    path: { certificateId: 'cert-1' },
+  }));
+  assert.equal(again.statusCode, 409);
+  assert.equal(JSON.parse(again.body).status, 'superseded');
+  assert.equal(JSON.parse(again.body).supersededByCertificateId, 'cert-2');
+});
+
+test('renewal expiry must be later than the current expiry', async () => {
+  const handler = makeHandler();
+  await createOne(handler);
+  for (const expiresOn of ['2027-02-15', '2026-02-15']) {
+    const res = await handler(event('POST /certificates/{certificateId}/renew', {
+      body: { businessId: 'sparkies-r-us', expiresOn },
+      path: { certificateId: 'cert-1' },
+    }));
+    assert.equal(res.statusCode, 400);
+    assert.ok(JSON.parse(res.body).errors.some((e) => e.includes('after the current expiry')));
+  }
+});
+
+test('renewal that duplicates another active record is a 409 and changes nothing', async () => {
+  const handler = makeHandler();
+  await createOne(handler); // cert-1, expires 2027-02-15
+  await createOne(handler, { expiresOn: '2028-02-15' }); // cert-2, same holder/type
+  const res = await handler(event('POST /certificates/{certificateId}/renew', {
+    body: { businessId: 'sparkies-r-us', expiresOn: '2028-02-15' },
+    path: { certificateId: 'cert-1' },
+  }));
+  assert.equal(res.statusCode, 409);
+  assert.equal(JSON.parse(res.body).existingCertificateId, 'cert-2');
+  const list = JSON.parse((await handler(
+    event('GET /certificates', { query: { businessId: 'sparkies-r-us', status: 'all' } }),
+  )).body);
+  assert.ok(list.certificates.every((c) => c.status === 'active'));
+});
+
+test('retire stops the warning, keeps history, frees the duplicate guard', async () => {
+  const handler = makeHandler();
+  await createOne(handler, {
+    holderType: 'person', holderName: 'Jamie Lee',
+    certificateType: 'first-aid', expiresOn: '2027-01-10',
+  });
+  const res = await handler(event('POST /certificates/{certificateId}/retire', {
+    body: { businessId: 'sparkies-r-us', reason: 'holder-left' },
+    path: { certificateId: 'cert-1' },
+  }));
+  assert.equal(res.statusCode, 200);
+  const { certificate } = JSON.parse(res.body);
+  assert.equal(certificate.status, 'retired');
+  assert.equal(certificate.retireReason, 'holder-left');
+  assert.equal(certificate.actionRequired, false);
+
+  const active = JSON.parse((await handler(
+    event('GET /certificates', { query: { businessId: 'sparkies-r-us' } }),
+  )).body);
+  assert.equal(active.certificates.length, 0);
+
+  // The same paper recorded again (holder rejoined) is not a duplicate
+  // of the retired history record.
+  const again = await handler(event('POST /certificates', {
+    body: {
+      ...PAYLOAD, holderType: 'person', holderName: 'Jamie Lee',
+      certificateType: 'first-aid', expiresOn: '2027-01-10',
+    },
+  }));
+  assert.equal(again.statusCode, 201);
+});
+
+test('retiring twice is a 409; unknown reason is a 400', async () => {
+  const handler = makeHandler();
+  await createOne(handler);
+  const badReason = await handler(event('POST /certificates/{certificateId}/retire', {
+    body: { businessId: 'sparkies-r-us', reason: 'because' },
+    path: { certificateId: 'cert-1' },
+  }));
+  assert.equal(badReason.statusCode, 400);
+  await handler(event('POST /certificates/{certificateId}/retire', {
+    body: { businessId: 'sparkies-r-us' },
+    path: { certificateId: 'cert-1' },
+  }));
+  const twice = await handler(event('POST /certificates/{certificateId}/retire', {
+    body: { businessId: 'sparkies-r-us' },
+    path: { certificateId: 'cert-1' },
+  }));
+  assert.equal(twice.statusCode, 409);
+  assert.equal(JSON.parse(twice.body).status, 'retired');
+});
+
+test('renew/retire for another business is the same 404; missing businessId is 400', async () => {
+  const handler = makeHandler();
+  await createOne(handler);
+  for (const route of ['POST /certificates/{certificateId}/renew', 'POST /certificates/{certificateId}/retire']) {
+    const other = await handler(event(route, {
+      body: { businessId: 'someone-else', expiresOn: '2028-02-15' },
+      path: { certificateId: 'cert-1' },
+    }));
+    assert.equal(other.statusCode, 404);
+    const missing = await handler(event(route, {
+      body: { expiresOn: '2028-02-15' },
+      path: { certificateId: 'cert-1' },
+    }));
+    assert.equal(missing.statusCode, 400);
+  }
 });

@@ -7,6 +7,8 @@ const {
   daysUntilExpiry,
   bucketFor,
   validateCreateCertificate,
+  validateRenewal,
+  validateRetire,
   toPublicCertificate,
   compareByExpiry,
 } = require('../src/certificates');
@@ -148,4 +150,100 @@ test('sort is soonest expiry first, holder breaks ties', () => {
     { expiresOn: '2027-06-30', holderName: 'Amy' },
   ].sort(compareByExpiry);
   assert.deepEqual(rows.map((r) => r.holderName), ['Bob', 'Amy', 'Zoe']);
+});
+
+// --- Day 2: renewal + retire rules -----------------------------------
+
+function existingRecord(overrides = {}) {
+  const { value } = validateCreateCertificate(valid({
+    certificateType: 'insurance', holderType: 'business',
+    holderName: 'Sparkies R Us', expiresOn: '2027-02-15',
+    certificateNumber: 'POL-1', issuer: 'Example Insurance Co',
+  }), TODAY);
+  return { ...value, certificateId: 'cert-1', createdAt: 'x', updatedAt: 'x', ...overrides };
+}
+
+test('renewal inherits holder/type/window, not number or issuer', () => {
+  const { errors, value } = validateRenewal(
+    { businessId: 'sparkies-r-us', expiresOn: '2028-02-15' },
+    existingRecord(),
+    TODAY,
+  );
+  assert.deepEqual(errors, []);
+  assert.equal(value.holderName, 'Sparkies R Us');
+  assert.equal(value.certificateType, 'insurance');
+  assert.equal(value.leadDays, 60);
+  assert.equal(value.certificateNumber, null);
+  assert.equal(value.issuer, null);
+  assert.equal(value.status, 'active');
+  assert.equal(value.supersedesCertificateId, 'cert-1');
+  assert.match(value.fingerprint, /^[0-9a-f]{64}$/);
+});
+
+test('renewal cannot change holder or type, even if sent', () => {
+  const { value } = validateRenewal(
+    {
+      businessId: 'sparkies-r-us', expiresOn: '2028-02-15',
+      holderName: 'Someone Else', certificateType: 'first-aid', status: 'retired',
+    },
+    existingRecord(),
+    TODAY,
+  );
+  assert.equal(value.holderName, 'Sparkies R Us');
+  assert.equal(value.certificateType, 'insurance');
+  assert.equal(value.status, 'active');
+});
+
+test('renewal leadDays can be overridden and is range-checked', () => {
+  const existing = existingRecord();
+  assert.equal(
+    validateRenewal({ businessId: 'b', expiresOn: '2028-02-15', leadDays: 90 }, existing, TODAY).value.leadDays,
+    90,
+  );
+  assert.ok(
+    validateRenewal({ businessId: 'b', expiresOn: '2028-02-15', leadDays: 366 }, existing, TODAY).errors.length > 0,
+  );
+});
+
+test('renewal expiry must be a real, later, sane date', () => {
+  const existing = existingRecord();
+  for (const expiresOn of ['2027-02-15', '2027-02-14', '2028-02-30', '2040-01-01']) {
+    assert.ok(
+      validateRenewal({ businessId: 'b', expiresOn }, existing, TODAY).errors.length > 0,
+      expiresOn,
+    );
+  }
+  assert.ok(
+    validateRenewal(
+      { businessId: 'b', expiresOn: '2028-02-15', issuedOn: '2028-03-01' },
+      existing, TODAY,
+    ).errors.some((e) => e.includes('issuedOn')),
+  );
+});
+
+test('retire reason is an optional enum', () => {
+  assert.deepEqual(
+    validateRetire({ businessId: 'b', reason: 'Holder-Left' }).value,
+    { businessId: 'b', reason: 'holder-left' },
+  );
+  assert.equal(validateRetire({ businessId: 'b' }).value.reason, null);
+  assert.ok(validateRetire({ businessId: 'b', reason: 'whatever' }).errors.length > 0);
+  assert.ok(validateRetire({}).errors.length > 0);
+  assert.ok(validateRetire(null).errors.length > 0);
+});
+
+test('superseded and retired records never require action', () => {
+  for (const status of ['superseded', 'retired']) {
+    const pub = toPublicCertificate(
+      existingRecord({ status, expiresOn: '2026-12-01' }),
+      TODAY,
+    );
+    assert.equal(pub.bucket, 'expired'); // date view kept for history
+    assert.equal(pub.actionRequired, false);
+  }
+  const pub = toPublicCertificate(existingRecord(), TODAY);
+  assert.equal(pub.supersedesCertificateId, null);
+  assert.equal(pub.supersededByCertificateId, null);
+  assert.equal(pub.retiredAt, null);
+  assert.equal(pub.retireReason, null);
 });
