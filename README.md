@@ -198,7 +198,7 @@ The expensive strata failures are quiet ones: a burst pipe filed as "low" becaus
 **Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon DynamoDB
 **Architecture**: A small trade firm records every licence, insurance policy, vehicle rego and safety certificate it must keep current; Lambda stores each one exactly once in DynamoDB and reads the register back soonest-expiry first with a derived action-required flag
 
-The failure this case targets is quiet: a licence or insurance policy lapses and nobody notices until a client, insurer or site inspector asks, by which time renewing takes weeks the firm does not have. **Day 1 of 5 — register intake and read side, not deployed.**
+The failure this case targets is quiet: a licence or insurance policy lapses and nobody notices until a client, insurer or site inspector asks, by which time renewing takes weeks the firm does not have. **Day 2 of 5 — register, renewal supersede and retire, not deployed.**
 
 **Key Features**:
 
@@ -207,8 +207,9 @@ The failure this case targets is quiet: a licence or insurance policy lapses and
 - Warning windows match the paper: insurance and trade licences warn 60 days out (quotes and paperwork take weeks), vehicle rego 14 days (payable same day), the rest 30 days, overridable per record with `leadDays`
 - Duplicate records are a `409`: fingerprint of business + holder + type + expiry date, record and guard written in one conditional DynamoDB transaction, and the `409` names the existing record; a renewal has a new expiry date and never collides
 - Validation reports every field error at once, unknown fields are dropped, dates must be real calendar dates, and an expiry more than 10 years out is treated as a typo; already-expired certificates can still be recorded, because that is how a lapse gets noticed
-- Least-privilege function policy (own table only, no Scan/Delete), shared-secret header auth as a `NoEcho` parameter, API throttling, 14-day access logs with no request body
-- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (28 tests)
+- Renewal supersede + retire (Day 2): `POST /certificates/{certificateId}/renew` writes the new record and its guard, marks the old record superseded and removes the old guard in one conditional DynamoDB transaction (all four writes land or none do); `POST /certificates/{certificateId}/retire` stops tracking a holder who has left. History is kept and readable, the list is active-only by default (`status=all` for audit), and superseded/retired records never warn again
+- Least-privilege function policy (own table only, no Scan; Update/Delete added Day 2 for the transactional lifecycle writes, deletes restricted to duplicate guards by the code), shared-secret header auth as a `NoEcho` parameter, API throttling, 14-day access logs with no request body
+- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (42 tests)
 
 **AWS Services Used**:
 
