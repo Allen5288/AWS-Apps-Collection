@@ -19,18 +19,24 @@ test('table is on-demand with PITR and encryption', () => {
   assert.match(template, /SSEEnabled: true/);
 });
 
-test('function policy is own-table only, no Scan or Delete', () => {
+test('function policy is own-table only, no Scan', () => {
   assert.match(template, /dynamodb:PutItem/);
   assert.match(template, /dynamodb:GetItem/);
   assert.match(template, /dynamodb:Query/);
+  // Day 2: transactional renewal/retire needs UpdateItem, and removing
+  // a duplicate guard needs DeleteItem. Records themselves are never
+  // deleted by the code; IAM cannot scope that to guard items.
+  assert.match(template, /dynamodb:UpdateItem/);
+  assert.match(template, /dynamodb:DeleteItem/);
   assert.doesNotMatch(template, /dynamodb:Scan/);
-  assert.doesNotMatch(template, /dynamodb:DeleteItem/);
   assert.doesNotMatch(template, /Resource: '\*'/);
 });
 
-test('all three routes are wired to the HTTP API', () => {
+test('all five routes are wired to the HTTP API', () => {
   assert.match(template, /Path: \/certificates\n/);
-  assert.match(template, /Path: \/certificates\/\{certificateId\}/);
+  assert.match(template, /Path: \/certificates\/\{certificateId\}\n/);
+  assert.match(template, /Path: \/certificates\/\{certificateId\}\/renew/);
+  assert.match(template, /Path: \/certificates\/\{certificateId\}\/retire/);
   assert.match(template, /Method: POST/);
   assert.match(template, /Method: GET/);
 });
