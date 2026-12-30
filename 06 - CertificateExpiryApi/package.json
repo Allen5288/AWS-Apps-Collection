@@ -1,8 +1,8 @@
 {
   "name": "06-certificate-expiry-api",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Certificate expiry API (API Gateway HTTP API + Lambda + DynamoDB, SAM). Day 1 of 5: a small trade firm records licences, insurance, vehicle rego and safety certificates; reads derive days-until-expiry, a bucket and an action-required flag from each type's warning window, and duplicate records are a 409. Not deployed.",
+  "description": "Certificate expiry API (API Gateway HTTP API + Lambda + DynamoDB, SAM). Day 2 of 5: a small trade firm records licences, insurance, vehicle rego and safety certificates; reads derive days-until-expiry, a bucket and an action-required flag from each type's warning window, duplicate records are a 409, a renewal supersedes the old record in one transaction, and retiring keeps history. Not deployed.",
   "license": "ISC",
   "engines": {
     "node": ">=18"
