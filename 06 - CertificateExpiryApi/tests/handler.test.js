@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const { createHandler } = require('../src/handler');
 
 const SECRET = 'test-secret-value';
@@ -9,8 +10,11 @@ const SECRET = 'test-secret-value';
 function fakeStore() {
   const records = new Map(); // businessId|certificateId -> item
   const guards = new Map(); // businessId|fingerprint -> certificateId
+  const slots = new Map(); // businessId|certificateId|uploadId -> slot
+  const uploadKeys = new Map(); // certificateId|idempotencyKey -> uploadId
   return {
     records,
+    slots,
     async createCertificate(item) {
       const guardKey = `${item.businessId}|${item.fingerprint}`;
       if (guards.has(guardKey)) {
@@ -76,15 +80,118 @@ function fakeStore() {
       });
       return { retired: true };
     },
+    // Same contract as the DynamoDB transactions: conditions checked
+    // before any write, idempotency guard decides simultaneous retries.
+    async createUploadSlot(slot) {
+      if (slot.idempotencyKey) {
+        const key = `${slot.certificateId}|${slot.idempotencyKey}`;
+        if (uploadKeys.has(key)) {
+          return {
+            created: false,
+            existing: slots.get(
+              `${slot.businessId}|${slot.certificateId}|${uploadKeys.get(key)}`,
+            ),
+          };
+        }
+        uploadKeys.set(key, slot.uploadId);
+      }
+      slots.set(`${slot.businessId}|${slot.certificateId}|${slot.uploadId}`, slot);
+      return { created: true };
+    },
+    async getUploadSlot(businessId, certificateId, uploadId) {
+      return slots.get(`${businessId}|${certificateId}|${uploadId}`) || null;
+    },
+    async completeUploadSlot({ slot, timestamp }) {
+      const key = `${slot.businessId}|${slot.certificateId}|${slot.uploadId}`;
+      const current = slots.get(key);
+      if (!current || current.status !== 'pending') {
+        return {
+          completed: false,
+          reason: 'not-pending',
+          currentStatus: current ? current.status : 'unknown',
+        };
+      }
+      const certKey = `${slot.businessId}|${slot.certificateId}`;
+      const cert = records.get(certKey);
+      if (!cert || cert.status !== 'active') {
+        return {
+          completed: false,
+          reason: 'certificate-not-active',
+          currentStatus: cert ? cert.status : 'unknown',
+        };
+      }
+      slots.set(key, { ...current, status: 'verified', verifiedAt: timestamp, updatedAt: timestamp });
+      records.set(certKey, {
+        ...cert,
+        documentUploadId: slot.uploadId,
+        documentFileName: slot.fileName,
+        documentContentType: slot.contentType,
+        documentSizeBytes: slot.sizeBytes,
+        documentSha256: slot.sha256,
+        documentObjectKey: slot.objectKey,
+        documentVerifiedAt: timestamp,
+        updatedAt: timestamp,
+      });
+      return { completed: true };
+    },
+    async rejectUploadSlot({ slot, timestamp, reasons }) {
+      const key = `${slot.businessId}|${slot.certificateId}|${slot.uploadId}`;
+      const current = slots.get(key);
+      if (!current || current.status !== 'pending') {
+        return { rejected: false, currentStatus: current ? current.status : 'unknown' };
+      }
+      slots.set(key, {
+        ...current,
+        status: 'rejected',
+        rejectedAt: timestamp,
+        rejectionReasons: reasons,
+        updatedAt: timestamp,
+      });
+      return { rejected: true };
+    },
+    async expireUploadSlot({ slot, timestamp }) {
+      const key = `${slot.businessId}|${slot.certificateId}|${slot.uploadId}`;
+      const current = slots.get(key);
+      if (!current || current.status !== 'pending') {
+        return { expired: false, currentStatus: current ? current.status : 'unknown' };
+      }
+      slots.set(key, { ...current, status: 'expired', updatedAt: timestamp });
+      return { expired: true };
+    },
   };
 }
 
-function makeHandler(store) {
+// Fake S3: presigning records what would be signed; tests "land" a
+// file by putting a head result under the slot's object key.
+function fakeDocuments() {
+  const objects = new Map(); // objectKey -> head result
+  const signed = [];
+  const deleted = [];
+  return {
+    objects,
+    signed,
+    deleted,
+    async createPresignedPut(args) {
+      signed.push(args);
+      return `https://documents.example.invalid/${args.objectKey}?signed=1`;
+    },
+    async headObject(objectKey) {
+      return objects.get(objectKey) || null;
+    },
+    async deleteObject(objectKey) {
+      deleted.push(objectKey);
+      objects.delete(objectKey);
+    },
+  };
+}
+
+function makeHandler(store, documents, clockRef) {
   let n = 0;
   return createHandler({
     store: store || fakeStore(),
+    documents: documents === undefined ? fakeDocuments() : documents,
     secret: SECRET,
-    now: () => '2026-12-30T00:00:00.000Z',
+    now: () => (clockRef ? clockRef.value : '2026-12-30T00:00:00.000Z'),
     newId: () => `cert-${++n}`,
   });
 }
@@ -401,4 +508,244 @@ test('renew/retire for another business is the same 404; missing businessId is 4
     }));
     assert.equal(missing.statusCode, 400);
   }
+});
+
+// --- Day 3: document upload slots + landed-file verification ---------
+
+const UPLOAD = {
+  businessId: 'sparkies-r-us',
+  fileName: 'insurance-policy.pdf',
+  contentType: 'application/pdf',
+  sizeBytes: 123456,
+};
+
+async function createSlot(handler, overrides = {}, certificateId = 'cert-1') {
+  const res = await handler(event('POST /certificates/{certificateId}/document-uploads', {
+    body: { ...UPLOAD, ...overrides },
+    path: { certificateId },
+  }));
+  return res;
+}
+
+function verifyEvent(uploadId, certificateId = 'cert-1', businessId = 'sparkies-r-us') {
+  return event('POST /certificates/{certificateId}/document-uploads/{uploadId}/verify', {
+    body: { businessId },
+    path: { certificateId, uploadId },
+  });
+}
+
+test('upload slot is a presigned PUT bound to the exact declaration', async () => {
+  const documents = fakeDocuments();
+  const handler = makeHandler(fakeStore(), documents);
+  await createOne(handler);
+  const sha256 = crypto.createHash('sha256').update('paper').digest('hex');
+  const res = await createSlot(handler, { sha256 });
+  assert.equal(res.statusCode, 201);
+  const { upload } = JSON.parse(res.body);
+  assert.equal(upload.status, 'pending');
+  assert.equal(upload.method, 'PUT');
+  assert.equal(upload.expiresAt, '2026-12-30T00:15:00.000Z'); // 15 minutes
+  assert.equal(upload.requiredHeaders['content-type'], 'application/pdf');
+  assert.equal(
+    upload.requiredHeaders['x-amz-checksum-sha256'],
+    Buffer.from(sha256, 'hex').toString('base64'),
+  );
+  assert.equal(upload.objectKey, undefined); // bucket layout stays private
+  assert.equal(documents.signed.length, 1);
+  assert.equal(documents.signed[0].contentType, 'application/pdf');
+  assert.equal(documents.signed[0].sizeBytes, 123456);
+  assert.equal(documents.signed[0].expiresInSeconds, 900);
+  assert.match(documents.signed[0].objectKey, /^certificates\/[0-9a-f]{16}\/cert-1\//);
+
+  const cert = JSON.parse((await handler(event('GET /certificates/{certificateId}', {
+    query: { businessId: 'sparkies-r-us' },
+    path: { certificateId: 'cert-1' },
+  }))).body).certificate;
+  assert.equal(cert.document, null); // pending paper is not on file yet
+});
+
+test('slot creation validates, needs an active record, hides other businesses', async () => {
+  const handler = makeHandler();
+  await createOne(handler);
+  const badType = await createSlot(handler, { contentType: 'text/html', fileName: 'x.html' });
+  assert.equal(badType.statusCode, 400);
+  const tooBig = await createSlot(handler, { sizeBytes: 11 * 1024 * 1024 });
+  assert.equal(tooBig.statusCode, 400);
+  const other = await handler(event('POST /certificates/{certificateId}/document-uploads', {
+    body: { ...UPLOAD, businessId: 'someone-else' },
+    path: { certificateId: 'cert-1' },
+  }));
+  assert.equal(other.statusCode, 404);
+
+  await handler(event('POST /certificates/{certificateId}/retire', {
+    body: { businessId: 'sparkies-r-us', reason: 'no-longer-required' },
+    path: { certificateId: 'cert-1' },
+  }));
+  const retired = await createSlot(handler);
+  assert.equal(retired.statusCode, 409);
+  assert.equal(JSON.parse(retired.body).status, 'retired');
+
+  const unconfigured = makeHandler(fakeStore(), null);
+  await createOne(unconfigured);
+  assert.equal((await createSlot(unconfigured)).statusCode, 503);
+});
+
+test('verify marks the document on file only when the landed file matches', async () => {
+  const documents = fakeDocuments();
+  const handler = makeHandler(fakeStore(), documents);
+  await createOne(handler);
+  const sha256 = crypto.createHash('sha256').update('paper').digest('hex');
+  const { upload } = JSON.parse((await createSlot(handler, { sha256 })).body);
+
+  // Nothing landed yet: retryable, slot stays pending.
+  const early = await handler(verifyEvent(upload.uploadId));
+  assert.equal(early.statusCode, 409);
+  assert.match(JSON.parse(early.body).error, /has not landed yet/);
+
+  documents.objects.set(documents.signed[0].objectKey, {
+    contentLength: 123456,
+    contentType: 'application/pdf',
+    checksumSha256: Buffer.from(sha256, 'hex').toString('base64'),
+  });
+  const res = await handler(verifyEvent(upload.uploadId));
+  assert.equal(res.statusCode, 200);
+  const { certificate, upload: verified } = JSON.parse(res.body);
+  assert.equal(verified.status, 'verified');
+  assert.equal(certificate.document.status, 'verified');
+  assert.equal(certificate.document.fileName, 'insurance-policy.pdf');
+  assert.equal(certificate.document.sha256, sha256);
+  assert.equal(certificate.document.objectKey, undefined);
+
+  // Verifying again is the same answer, not a second decision.
+  assert.equal((await handler(verifyEvent(upload.uploadId))).statusCode, 200);
+  const cert = JSON.parse((await handler(event('GET /certificates/{certificateId}', {
+    query: { businessId: 'sparkies-r-us' },
+    path: { certificateId: 'cert-1' },
+  }))).body).certificate;
+  assert.equal(cert.document.uploadId, upload.uploadId);
+});
+
+test('mismatched landed file is rejected, deleted, and never reaches the record', async () => {
+  const documents = fakeDocuments();
+  const handler = makeHandler(fakeStore(), documents);
+  await createOne(handler);
+  const { upload } = JSON.parse((await createSlot(handler)).body);
+  documents.objects.set(documents.signed[0].objectKey, {
+    contentLength: 999,
+    contentType: 'image/png',
+    checksumSha256: null,
+  });
+  const res = await handler(verifyEvent(upload.uploadId));
+  assert.equal(res.statusCode, 422);
+  const body = JSON.parse(res.body);
+  assert.equal(body.reasons.length, 2); // size and type
+  assert.equal(body.objectDeleted, true);
+  assert.deepEqual(documents.deleted, [documents.signed[0].objectKey]);
+  assert.equal(body.upload.status, 'rejected');
+
+  assert.equal((await handler(verifyEvent(upload.uploadId))).statusCode, 409);
+  const cert = JSON.parse((await handler(event('GET /certificates/{certificateId}', {
+    query: { businessId: 'sparkies-r-us' },
+    path: { certificateId: 'cert-1' },
+  }))).body).certificate;
+  assert.equal(cert.document, null);
+});
+
+test('a rejected replacement upload keeps the verified document already on file', async () => {
+  const documents = fakeDocuments();
+  const handler = makeHandler(fakeStore(), documents);
+  await createOne(handler);
+  const first = JSON.parse((await createSlot(handler)).body).upload;
+  documents.objects.set(documents.signed[0].objectKey, {
+    contentLength: 123456, contentType: 'application/pdf', checksumSha256: null,
+  });
+  assert.equal((await handler(verifyEvent(first.uploadId))).statusCode, 200);
+
+  const second = JSON.parse((await createSlot(handler, { fileName: 'replacement.pdf' })).body).upload;
+  documents.objects.set(documents.signed[1].objectKey, {
+    contentLength: 1, contentType: 'application/pdf', checksumSha256: null,
+  });
+  assert.equal((await handler(verifyEvent(second.uploadId))).statusCode, 422);
+  const cert = JSON.parse((await handler(event('GET /certificates/{certificateId}', {
+    query: { businessId: 'sparkies-r-us' },
+    path: { certificateId: 'cert-1' },
+  }))).body).certificate;
+  assert.equal(cert.document.uploadId, first.uploadId); // good paper kept
+});
+
+test('slot with nothing landed expires; file landed in time verifies after expiry', async () => {
+  const clockRef = { value: '2026-12-30T00:00:00.000Z' };
+  const documents = fakeDocuments();
+  const handler = makeHandler(fakeStore(), documents, clockRef);
+  await createOne(handler);
+  const stale = JSON.parse((await createSlot(handler)).body).upload;
+  const landed = JSON.parse((await createSlot(handler, { fileName: 'landed.pdf' })).body).upload;
+  documents.objects.set(documents.signed[1].objectKey, {
+    contentLength: 123456, contentType: 'application/pdf', checksumSha256: null,
+  });
+
+  clockRef.value = '2026-12-30T01:00:00.000Z'; // past the 15-minute slot
+  const expired = await handler(verifyEvent(stale.uploadId));
+  assert.equal(expired.statusCode, 410);
+  assert.equal(JSON.parse(expired.body).upload.status, 'expired');
+  assert.equal((await handler(verifyEvent(stale.uploadId))).statusCode, 410);
+
+  const late = await handler(verifyEvent(landed.uploadId));
+  assert.equal(late.statusCode, 200); // bytes landed in time still count
+});
+
+test('idempotency key replays the same slot instead of minting a second', async () => {
+  const documents = fakeDocuments();
+  const handler = makeHandler(fakeStore(), documents);
+  await createOne(handler);
+  const first = await createSlot(handler, { idempotencyKey: 'attempt-1' });
+  assert.equal(first.statusCode, 201);
+  const replay = await createSlot(handler, { idempotencyKey: 'attempt-1' });
+  assert.equal(replay.statusCode, 200);
+  assert.equal(
+    JSON.parse(replay.body).upload.uploadId,
+    JSON.parse(first.body).upload.uploadId,
+  );
+  assert.ok(JSON.parse(replay.body).upload.uploadUrl); // fresh URL, same slot
+
+  const { upload } = JSON.parse(first.body);
+  documents.objects.set(documents.signed[0].objectKey, {
+    contentLength: 123456, contentType: 'application/pdf', checksumSha256: null,
+  });
+  await handler(verifyEvent(upload.uploadId));
+  const settled = await createSlot(handler, { idempotencyKey: 'attempt-1' });
+  assert.equal(settled.statusCode, 200);
+  assert.equal(JSON.parse(settled.body).upload.status, 'verified');
+  assert.equal(JSON.parse(settled.body).upload.uploadUrl, undefined);
+});
+
+test('document for a record superseded mid-upload is rejected and cleaned up', async () => {
+  const documents = fakeDocuments();
+  const handler = makeHandler(fakeStore(), documents);
+  await createOne(handler);
+  const { upload } = JSON.parse((await createSlot(handler)).body);
+  await handler(event('POST /certificates/{certificateId}/renew', {
+    body: { businessId: 'sparkies-r-us', expiresOn: '2028-02-15' },
+    path: { certificateId: 'cert-1' },
+  }));
+  documents.objects.set(documents.signed[0].objectKey, {
+    contentLength: 123456, contentType: 'application/pdf', checksumSha256: null,
+  });
+  const res = await handler(verifyEvent(upload.uploadId));
+  assert.equal(res.statusCode, 422);
+  assert.match(JSON.parse(res.body).reasons[0], /superseded/);
+  assert.equal(documents.deleted.length, 1);
+});
+
+test('verify needs a real slot and a businessId', async () => {
+  const handler = makeHandler();
+  await createOne(handler);
+  assert.equal((await handler(verifyEvent('no-such-upload'))).statusCode, 404);
+  const missing = await handler(event(
+    'POST /certificates/{certificateId}/document-uploads/{uploadId}/verify',
+    { body: {}, path: { certificateId: 'cert-1', uploadId: 'x' } },
+  ));
+  assert.equal(missing.statusCode, 400);
+  const other = await handler(verifyEvent('x', 'cert-1', 'someone-else'));
+  assert.equal(other.statusCode, 404);
 });

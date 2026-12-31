@@ -51,3 +51,38 @@ test('runtime is Node 20 arm64 with throttling', () => {
   assert.match(template, /- arm64/);
   assert.match(template, /ThrottlingRateLimit: 10/);
 });
+
+test('document bucket is private, encrypted and TLS-only', () => {
+  assert.match(template, /DocumentsBucket:/);
+  assert.match(template, /Type: AWS::S3::Bucket/);
+  for (const flag of [
+    'BlockPublicAcls',
+    'IgnorePublicAcls',
+    'BlockPublicPolicy',
+    'RestrictPublicBuckets',
+  ]) {
+    assert.match(template, new RegExp(`${flag}: true`));
+  }
+  assert.match(template, /SSEAlgorithm: AES256/);
+  assert.match(template, /aws:SecureTransport: 'false'/);
+  assert.match(template, /AbortIncompleteMultipartUpload/);
+  assert.doesNotMatch(template, /PublicRead/);
+});
+
+test('document IAM is prefix-scoped: put, head (get), delete rejected', () => {
+  assert.match(template, /s3:PutObject/);
+  assert.match(template, /s3:GetObject/);
+  assert.match(template, /s3:DeleteObject/);
+  assert.match(template, /certificates\/\*/);
+  assert.doesNotMatch(template, /s3:ListBucket/);
+  // (s3:* appears once, in the bucket policy's Deny-non-TLS statement.)
+});
+
+test('document upload routes are wired and bucket reaches the function', () => {
+  assert.match(template, /Path: \/certificates\/\{certificateId\}\/document-uploads\n/);
+  assert.match(
+    template,
+    /Path: \/certificates\/\{certificateId\}\/document-uploads\/\{uploadId\}\/verify/,
+  );
+  assert.match(template, /DOCUMENT_BUCKET: !Ref DocumentsBucket/);
+});
