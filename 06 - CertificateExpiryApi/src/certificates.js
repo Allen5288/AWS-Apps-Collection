@@ -362,6 +362,21 @@ function toPublicCertificate(item, asOf) {
     supersededAt: item.supersededAt || null,
     retiredAt: item.retiredAt || null,
     retireReason: item.retireReason || null,
+    // Day 3: the verified document on file, or null. Only a landed
+    // file that matched its upload slot's declaration is recorded
+    // here; pending and rejected slots never appear on the record,
+    // and the bucket/object key are never exposed.
+    document: item.documentUploadId
+      ? {
+          status: 'verified',
+          uploadId: item.documentUploadId,
+          fileName: item.documentFileName,
+          contentType: item.documentContentType,
+          sizeBytes: item.documentSizeBytes,
+          sha256: item.documentSha256 || null,
+          verifiedAt: item.documentVerifiedAt,
+        }
+      : null,
     daysUntilExpiry: days,
     bucket: bucketFor(days),
     // Only an active record can require action. A superseded or
