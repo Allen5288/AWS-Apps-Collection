@@ -1,7 +1,8 @@
 'use strict';
 
-// HTTP handler: record / list / get certificates (Day 1), plus the
-// renewal and retire workflow (Day 2).
+// HTTP handler: record / list / get certificates (Day 1), the
+// renewal and retire workflow (Day 2), and document upload slots
+// with landed-file verification (Day 3).
 // All rules live in certificates.js (pure, tested offline). This file
 // owns HTTP shape, the shared-secret check, and DynamoDB access behind
 // a small store interface so tests can inject an in-memory fake — the
@@ -20,6 +21,14 @@ const {
   BUCKETS,
   STATUSES,
 } = require('./certificates');
+const {
+  validateUploadRequest,
+  objectKeyFor,
+  sha256HexToBase64,
+  verifyLandedFile,
+  toPublicUpload,
+  UPLOAD_SLOT_TTL_SECONDS,
+} = require('./uploads');
 
 function json(statusCode, payload) {
   return {
@@ -76,10 +85,36 @@ function decodeCursor(cursor) {
 //   retireCertificate({ existing, timestamp, reason })
 //     -> { retired: true }
 //      | { retired: false, currentStatus }
+//   createUploadSlot(slot) -> { created: true }
+//                           | { created: false, existing: slot }
+//   getUploadSlot(businessId, certificateId, uploadId) -> slot | null
+//   completeUploadSlot({ slot, timestamp })
+//     -> { completed: true }
+//      | { completed: false, reason: 'not-pending', currentStatus }
+//      | { completed: false, reason: 'certificate-not-active',
+//          currentStatus }
+//   rejectUploadSlot({ slot, timestamp, reasons })
+//     -> { rejected: true } | { rejected: false, currentStatus }
+//   expireUploadSlot({ slot, timestamp })
+//     -> { expired: true } | { expired: false, currentStatus }
 //
+// Documents interface (real S3 implementation below, fake in tests):
+//   createPresignedPut({ objectKey, contentType, sizeBytes, sha256,
+//                        expiresInSeconds }) -> url
+//   headObject(objectKey)
+//     -> { contentLength, contentType, checksumSha256 } | null
+//   deleteObject(objectKey) -> void
+// The file itself never passes through this function: the caller PUTs
+// straight to S3 with the presigned URL, and verification only heads
+// the landed object. That keeps licence scans out of Lambda memory,
+// logs and the 10-second timeout entirely.
+
 // Keys: pk = BUSINESS#<businessId>
 //       sk = CERT#<certificateId>  the record itself
 //       sk = DUP#<fingerprint>     duplicate guard, one per active record
+//       sk = UPLOAD#<certificateId>#<uploadId>  one upload slot
+//       sk = UPLKEY#<sha256(certificateId|idempotencyKey)>
+//                                  idempotency guard for slot creation
 // Record + guard are written in one conditional transaction, so the
 // same policy recorded twice is a 409 decided by DynamoDB, not timing.
 // Day 2 keeps that shape: a renewal writes the new record + its guard,
@@ -88,7 +123,7 @@ function decodeCursor(cursor) {
 // neither) because a step failed halfway. Retiring likewise flips the
 // status and removes the guard atomically; the record itself is kept
 // as history and is never deleted.
-function createHandler({ store, secret, now, newId }) {
+function createHandler({ store, documents, secret, now, newId }) {
   const clock = now || (() => new Date().toISOString());
   const makeId = newId || (() => crypto.randomUUID());
 
@@ -281,6 +316,221 @@ function createHandler({ store, secret, now, newId }) {
     });
   }
 
+
+  // --- Day 3: document upload slots ---------------------------------
+  //
+  // Slot lifecycle: pending -> verified | rejected | expired. Only an
+  // active certificate can take a document: paper belongs on the
+  // current record, not on superseded history (renew first, then
+  // upload the new paper to the new record).
+
+  async function signSlot(slot) {
+    const remainingSeconds = Math.floor(
+      (Date.parse(slot.expiresAt) - Date.parse(clock())) / 1000,
+    );
+    const uploadUrl = await documents.createPresignedPut({
+      objectKey: slot.objectKey,
+      contentType: slot.contentType,
+      sizeBytes: slot.sizeBytes,
+      sha256: slot.sha256,
+      expiresInSeconds: Math.min(UPLOAD_SLOT_TTL_SECONDS, remainingSeconds),
+    });
+    // The signature binds these headers: the PUT must send the exact
+    // content type (and checksum, when declared) or S3 refuses it.
+    // Content-Length is bound too; browsers and HTTP clients set it
+    // from the body, so it is not listed as a header to set by hand.
+    const requiredHeaders = { 'content-type': slot.contentType };
+    if (slot.sha256) {
+      requiredHeaders['x-amz-checksum-sha256'] = sha256HexToBase64(slot.sha256);
+    }
+    return toPublicUpload(slot, { uploadUrl, requiredHeaders });
+  }
+
+  async function createDocumentUpload(event) {
+    if (!documents) {
+      return json(503, { error: 'document uploads are not configured' });
+    }
+    const loaded = await loadActiveCertificate(event);
+    if (loaded.error) return loaded.error;
+    const { body, existing } = loaded;
+    const { errors, value } = validateUploadRequest(body);
+    if (errors.length > 0) {
+      return json(400, { error: 'validation failed', errors });
+    }
+    const timestamp = clock();
+    const uploadId = makeId();
+    const slot = {
+      uploadId,
+      certificateId: existing.certificateId,
+      businessId: existing.businessId,
+      fileName: value.fileName,
+      contentType: value.contentType,
+      sizeBytes: value.sizeBytes,
+      sha256: value.sha256,
+      idempotencyKey: value.idempotencyKey,
+      objectKey: objectKeyFor({
+        businessId: existing.businessId,
+        certificateId: existing.certificateId,
+        uploadId,
+        contentType: value.contentType,
+      }),
+      status: 'pending',
+      expiresAt: new Date(
+        Date.parse(timestamp) + UPLOAD_SLOT_TTL_SECONDS * 1000,
+      ).toISOString(),
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+    const result = await store.createUploadSlot(slot);
+    if (!result.created) {
+      // Idempotent replay: same key, same slot. A pending slot gets a
+      // fresh URL for its remaining lifetime; a settled slot is
+      // reported as-is, and a rejected/expired one needs a new key
+      // for a new attempt rather than silently reviving.
+      const prior = result.existing;
+      if (prior.status === 'pending' && Date.parse(clock()) < Date.parse(prior.expiresAt)) {
+        return json(200, { upload: await signSlot(prior) });
+      }
+      if (prior.status === 'verified') {
+        return json(200, { upload: toPublicUpload(prior) });
+      }
+      return json(409, {
+        error: `upload slot for this idempotency key is ${prior.status}; use a new idempotency key for a new attempt`,
+        upload: toPublicUpload(prior),
+      });
+    }
+    return json(201, { upload: await signSlot(slot) });
+  }
+
+  async function verifyDocumentUpload(event) {
+    if (!documents) {
+      return json(503, { error: 'document uploads are not configured' });
+    }
+    const body = parseBody(event);
+    if (body === undefined) {
+      return json(400, { error: 'request body must be valid JSON' });
+    }
+    const businessId =
+      body && typeof body.businessId === 'string' ? body.businessId.trim() : '';
+    if (!businessId) {
+      return json(400, { error: 'businessId is required' });
+    }
+    const certificateId = event.pathParameters && event.pathParameters.certificateId;
+    const uploadId = event.pathParameters && event.pathParameters.uploadId;
+    const existing = await store.getCertificate(businessId, certificateId);
+    if (!existing) {
+      return json(404, { error: 'certificate not found' });
+    }
+    const slot = await store.getUploadSlot(businessId, certificateId, uploadId);
+    if (!slot) {
+      return json(404, { error: 'upload slot not found' });
+    }
+    // Settled slots answer from the record, without touching S3:
+    // verifying twice is the same answer, not a second decision.
+    if (slot.status === 'verified') {
+      return json(200, {
+        certificate: toPublicCertificate(existing, dateOnlyOf(clock())),
+        upload: toPublicUpload(slot),
+      });
+    }
+    if (slot.status === 'rejected') {
+      return json(409, {
+        error: 'upload was rejected; create a new upload slot',
+        upload: toPublicUpload(slot),
+      });
+    }
+    if (slot.status === 'expired') {
+      return json(410, {
+        error: 'upload slot expired; create a new upload slot',
+        upload: toPublicUpload(slot),
+      });
+    }
+    const timestamp = clock();
+    const head = await documents.headObject(slot.objectKey);
+    if (!head) {
+      if (Date.parse(timestamp) < Date.parse(slot.expiresAt)) {
+        // Nothing has landed yet and the URL is still live: this is
+        // "not yet", not a failure. The slot stays pending.
+        return json(409, {
+          error: 'uploaded file has not landed yet; upload first, then verify',
+          upload: toPublicUpload(slot),
+        });
+      }
+      await store.expireUploadSlot({ slot, timestamp });
+      return json(410, {
+        error: 'upload slot expired before any file landed; create a new upload slot',
+        upload: toPublicUpload({ ...slot, status: 'expired' }),
+      });
+    }
+    // A file that landed in time can be verified after the slot's
+    // upload expiry: expiry governs the presigned PUT, not how long
+    // the firm may take to press "verify" on bytes already on file.
+    const { ok, reasons } = verifyLandedFile(slot, head);
+    if (!ok || existing.status !== 'active') {
+      const allReasons = ok
+        ? [`certificate is ${existing.status}; document belongs on the active record`]
+        : reasons;
+      const rejected = await store.rejectUploadSlot({
+        slot,
+        timestamp,
+        reasons: allReasons,
+      });
+      if (!rejected.rejected) {
+        return json(409, {
+          error: `upload slot is ${rejected.currentStatus}`,
+          status: rejected.currentStatus,
+        });
+      }
+      // Remove the unverified bytes so the private bucket only ever
+      // holds paper that matched its declaration. If the delete
+      // fails the slot is still rejected; the orphan is reported,
+      // not hidden, and Day 5 retention sweeps it.
+      let objectDeleted = true;
+      try {
+        await documents.deleteObject(slot.objectKey);
+      } catch (err) {
+        objectDeleted = false;
+        console.error('rejected upload cleanup failed', err && err.name);
+      }
+      return json(422, {
+        error: 'uploaded file did not match the upload slot declaration',
+        reasons: allReasons,
+        objectDeleted,
+        upload: toPublicUpload({
+          ...slot,
+          status: 'rejected',
+          rejectedAt: timestamp,
+          rejectionReasons: allReasons,
+        }),
+      });
+    }
+    const completed = await store.completeUploadSlot({ slot, timestamp });
+    if (!completed.completed) {
+      return json(409, {
+        error:
+          completed.reason === 'certificate-not-active'
+            ? `certificate is ${completed.currentStatus}; document belongs on the active record`
+            : `upload slot is ${completed.currentStatus}`,
+        status: completed.currentStatus,
+      });
+    }
+    const updated = {
+      ...existing,
+      documentUploadId: slot.uploadId,
+      documentFileName: slot.fileName,
+      documentContentType: slot.contentType,
+      documentSizeBytes: slot.sizeBytes,
+      documentSha256: slot.sha256,
+      documentObjectKey: slot.objectKey,
+      documentVerifiedAt: timestamp,
+      updatedAt: timestamp,
+    };
+    return json(200, {
+      certificate: toPublicCertificate(updated, dateOnlyOf(timestamp)),
+      upload: toPublicUpload({ ...slot, status: 'verified', verifiedAt: timestamp }),
+    });
+  }
+
   async function getCertificate(event) {
     const params = event.queryStringParameters || {};
     const businessId = (params.businessId || '').trim();
@@ -316,6 +566,15 @@ function createHandler({ store, secret, now, newId }) {
       }
       if (routeKey === 'POST /certificates/{certificateId}/retire') {
         return await retireCertificate(event);
+      }
+      if (routeKey === 'POST /certificates/{certificateId}/document-uploads') {
+        return await createDocumentUpload(event);
+      }
+      if (
+        routeKey ===
+        'POST /certificates/{certificateId}/document-uploads/{uploadId}/verify'
+      ) {
+        return await verifyDocumentUpload(event);
       }
       return json(404, { error: 'route not found' });
     } catch (err) {
@@ -558,6 +817,286 @@ function createDynamoStore(tableName) {
         };
       }
     },
+
+    // Slot + idempotency guard in one transaction, same shape as the
+    // duplicate guard: whichever simultaneous retry writes the guard
+    // first owns the slot, the other reads the winner back.
+    async createUploadSlot(slot) {
+      const pk = `BUSINESS#${slot.businessId}`;
+      const slotItem = {
+        pk,
+        sk: `UPLOAD#${slot.certificateId}#${slot.uploadId}`,
+        ...slot,
+      };
+      const items = [
+        {
+          Put: {
+            TableName: tableName,
+            Item: slotItem,
+            ConditionExpression: 'attribute_not_exists(pk)',
+          },
+        },
+      ];
+      let guardSk = null;
+      if (slot.idempotencyKey) {
+        guardSk = `UPLKEY#${crypto
+          .createHash('sha256')
+          .update(`${slot.certificateId}|${slot.idempotencyKey}`)
+          .digest('hex')}`;
+        items.push({
+          Put: {
+            TableName: tableName,
+            Item: {
+              pk,
+              sk: guardSk,
+              certificateId: slot.certificateId,
+              uploadId: slot.uploadId,
+            },
+            ConditionExpression: 'attribute_not_exists(pk)',
+          },
+        });
+      }
+      try {
+        await doc.send(new TransactWriteCommand({ TransactItems: items }));
+        return { created: true };
+      } catch (err) {
+        if (err.name !== 'TransactionCanceledException' || !guardSk) throw err;
+        const guard = await doc.send(
+          new GetCommand({ TableName: tableName, Key: { pk, sk: guardSk } }),
+        );
+        if (!guard.Item) throw err;
+        const existing = await this.getUploadSlot(
+          slot.businessId,
+          guard.Item.certificateId,
+          guard.Item.uploadId,
+        );
+        return { created: false, existing };
+      }
+    },
+
+    async getUploadSlot(businessId, certificateId, uploadId) {
+      const result = await doc.send(
+        new GetCommand({
+          TableName: tableName,
+          Key: {
+            pk: `BUSINESS#${businessId}`,
+            sk: `UPLOAD#${certificateId}#${uploadId}`,
+          },
+        }),
+      );
+      return result.Item || null;
+    },
+
+    // Verified is one transaction: slot pending -> verified and the
+    // certificate gains its document summary, only while the
+    // certificate is still active. A renewal landing between upload
+    // and verify cancels the whole thing rather than attaching new
+    // paper to superseded history.
+    async completeUploadSlot({ slot, timestamp }) {
+      const pk = `BUSINESS#${slot.businessId}`;
+      try {
+        await doc.send(
+          new TransactWriteCommand({
+            TransactItems: [
+              {
+                Update: {
+                  TableName: tableName,
+                  Key: { pk, sk: `UPLOAD#${slot.certificateId}#${slot.uploadId}` },
+                  UpdateExpression:
+                    'SET #status = :verified, verifiedAt = :timestamp, ' +
+                    'updatedAt = :timestamp',
+                  ConditionExpression: '#status = :pending',
+                  ExpressionAttributeNames: { '#status': 'status' },
+                  ExpressionAttributeValues: {
+                    ':verified': 'verified',
+                    ':pending': 'pending',
+                    ':timestamp': timestamp,
+                  },
+                },
+              },
+              {
+                Update: {
+                  TableName: tableName,
+                  Key: { pk, sk: `CERT#${slot.certificateId}` },
+                  UpdateExpression:
+                    'SET documentUploadId = :uploadId, ' +
+                    'documentFileName = :fileName, ' +
+                    'documentContentType = :contentType, ' +
+                    'documentSizeBytes = :sizeBytes, ' +
+                    'documentSha256 = :sha256, ' +
+                    'documentObjectKey = :objectKey, ' +
+                    'documentVerifiedAt = :timestamp, ' +
+                    'updatedAt = :timestamp',
+                  ConditionExpression: '#status = :active',
+                  ExpressionAttributeNames: { '#status': 'status' },
+                  ExpressionAttributeValues: {
+                    ':active': 'active',
+                    ':uploadId': slot.uploadId,
+                    ':fileName': slot.fileName,
+                    ':contentType': slot.contentType,
+                    ':sizeBytes': slot.sizeBytes,
+                    ':sha256': slot.sha256,
+                    ':objectKey': slot.objectKey,
+                    ':timestamp': timestamp,
+                  },
+                },
+              },
+            ],
+          }),
+        );
+        return { completed: true };
+      } catch (err) {
+        if (err.name !== 'TransactionCanceledException') throw err;
+        const currentSlot = await this.getUploadSlot(
+          slot.businessId,
+          slot.certificateId,
+          slot.uploadId,
+        );
+        if (!currentSlot || currentSlot.status !== 'pending') {
+          return {
+            completed: false,
+            reason: 'not-pending',
+            currentStatus: currentSlot ? currentSlot.status : 'unknown',
+          };
+        }
+        const cert = await this.getCertificate(slot.businessId, slot.certificateId);
+        return {
+          completed: false,
+          reason: 'certificate-not-active',
+          currentStatus: cert ? cert.status : 'unknown',
+        };
+      }
+    },
+
+    // Rejected / expired touch the slot only. The certificate keeps
+    // whatever verified document it already had: a failed replacement
+    // upload must not erase good paper already on file.
+    async rejectUploadSlot({ slot, timestamp, reasons }) {
+      return settleSlot(this, slot, {
+        status: 'rejected',
+        timestamp,
+        extra: 'rejectedAt = :timestamp, rejectionReasons = :reasons, ',
+        values: { ':reasons': reasons },
+        resultKey: 'rejected',
+      });
+    },
+
+    async expireUploadSlot({ slot, timestamp }) {
+      return settleSlot(this, slot, {
+        status: 'expired',
+        timestamp,
+        extra: '',
+        values: {},
+        resultKey: 'expired',
+      });
+    },
+  };
+
+  async function settleSlot(store, slot, { status, timestamp, extra, values, resultKey }) {
+    const pk = `BUSINESS#${slot.businessId}`;
+    try {
+      await doc.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              Update: {
+                TableName: tableName,
+                Key: { pk, sk: `UPLOAD#${slot.certificateId}#${slot.uploadId}` },
+                UpdateExpression:
+                  `SET #status = :settled, ${extra}updatedAt = :timestamp`,
+                ConditionExpression: '#status = :pending',
+                ExpressionAttributeNames: { '#status': 'status' },
+                ExpressionAttributeValues: {
+                  ':settled': status,
+                  ':pending': 'pending',
+                  ':timestamp': timestamp,
+                  ...values,
+                },
+              },
+            },
+          ],
+        }),
+      );
+      return { [resultKey]: true };
+    } catch (err) {
+      if (err.name !== 'TransactionCanceledException') throw err;
+      const current = await store.getUploadSlot(
+        slot.businessId,
+        slot.certificateId,
+        slot.uploadId,
+      );
+      return {
+        [resultKey]: false,
+        currentStatus: current ? current.status : 'unknown',
+      };
+    }
+  }
+}
+
+// --- Real S3 documents store (lazy SDK require) ----------------------
+//
+// The bucket is private (public access blocked in the template); the
+// only way in is a presigned PUT signed with this function's role,
+// bound to one server-generated key, the exact content type and byte
+// count, and the declared SHA-256 when given. HeadObject needs
+// s3:GetObject on the object, so the role can read under the
+// certificates/ prefix — unavoidable for verification, and scoped to
+// that prefix in the template. No ListBucket, no access outside it.
+function createS3Documents(bucketName) {
+  const {
+    S3Client,
+    PutObjectCommand,
+    HeadObjectCommand,
+    DeleteObjectCommand,
+  } = require('@aws-sdk/client-s3');
+  const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+  const client = new S3Client({});
+
+  return {
+    async createPresignedPut({
+      objectKey,
+      contentType,
+      sizeBytes,
+      sha256,
+      expiresInSeconds,
+    }) {
+      const command = new PutObjectCommand({
+        Bucket: bucketName,
+        Key: objectKey,
+        ContentType: contentType,
+        ContentLength: sizeBytes,
+        ...(sha256 ? { ChecksumSHA256: sha256HexToBase64(sha256) } : {}),
+      });
+      return getSignedUrl(client, command, { expiresIn: expiresInSeconds });
+    },
+
+    async headObject(objectKey) {
+      try {
+        const result = await client.send(
+          new HeadObjectCommand({
+            Bucket: bucketName,
+            Key: objectKey,
+            ChecksumMode: 'ENABLED',
+          }),
+        );
+        return {
+          contentLength: result.ContentLength,
+          contentType: result.ContentType,
+          checksumSha256: result.ChecksumSHA256 || null,
+        };
+      } catch (err) {
+        if (err.name === 'NotFound' || err.$metadata?.httpStatusCode === 404) {
+          return null;
+        }
+        throw err;
+      }
+    },
+
+    async deleteObject(objectKey) {
+      await client.send(
+        new DeleteObjectCommand({ Bucket: bucketName, Key: objectKey }),
+      );
+    },
   };
 }
 
@@ -567,10 +1106,18 @@ async function lambdaHandler(event) {
   if (!cachedHandler) {
     cachedHandler = createHandler({
       store: createDynamoStore(process.env.TABLE_NAME),
+      documents: process.env.DOCUMENT_BUCKET
+        ? createS3Documents(process.env.DOCUMENT_BUCKET)
+        : null,
       secret: process.env.CERTIFICATE_SECRET,
     });
   }
   return cachedHandler(event);
 }
 
-module.exports = { createHandler, createDynamoStore, handler: lambdaHandler };
+module.exports = {
+  createHandler,
+  createDynamoStore,
+  createS3Documents,
+  handler: lambdaHandler,
+};

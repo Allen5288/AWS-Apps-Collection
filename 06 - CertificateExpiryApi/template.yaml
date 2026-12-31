@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Certificate Expiry API (Day 2 of 5): a small trade firm records the
+  Certificate Expiry API (Day 3 of 5): a small trade firm records the
   licences, insurance, vehicle rego and safety certificates it must
   keep current, and reads them back soonest-expiry first with a derived
   bucket (expired / due-7 / due-30 / due-90 / current) and an
@@ -9,7 +9,11 @@ Description: >
   certificate recorded twice is a 409 via a fingerprint guard written
   in the same DynamoDB transaction. Day 2 adds the renewal workflow
   (a renewal supersedes the old record in one transaction) and retire
-  for a holder who has left, with history kept. Not deployed.
+  for a holder who has left, with history kept. Day 3 adds document
+  upload slots: a short-lived presigned PUT into a private S3 bucket,
+  bound to the exact declared type, size and optional SHA-256, with
+  landed-file verification before the paper counts as on file.
+  Not deployed.
 
 Parameters:
   CertificateSecret:
@@ -31,6 +35,7 @@ Globals:
     Environment:
       Variables:
         TABLE_NAME: !Ref CertificatesTable
+        DOCUMENT_BUCKET: !Ref DocumentsBucket
         CERTIFICATE_SECRET: !Ref CertificateSecret
 
 Resources:
@@ -50,10 +55,56 @@ Resources:
           KeyType: RANGE
       # pk = BUSINESS#<businessId>
       # sk = CERT#<certificateId>  |  DUP#<fingerprint> (duplicate guard)
+      #    |  UPLOAD#<certificateId>#<uploadId> (document upload slot)
+      #    |  UPLKEY#<hash> (upload idempotency guard)
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       SSESpecification:
         SSEEnabled: true
+
+  # The paper itself. Private by construction: every public-access
+  # switch is on, encryption at rest is on, and the bucket policy
+  # refuses non-TLS requests. The only way in is a presigned PUT
+  # signed by the function role, bound to one server-generated key
+  # under certificates/ and the exact declared type/size/checksum.
+  # No versioning yet: a rejected upload is deleted outright so
+  # unverified bytes do not linger as old versions; retention and
+  # lifecycle rules are Day 5.
+  DocumentsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  DocumentsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DocumentsBucket
+      PolicyDocument:
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt DocumentsBucket.Arn
+              - !Sub '${DocumentsBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
 
   CertificatesApi:
     Type: AWS::Serverless::HttpApi
@@ -98,6 +149,18 @@ Resources:
                 - dynamodb:UpdateItem
                 - dynamodb:DeleteItem
               Resource: !GetAtt CertificatesTable.Arn
+        # Day 3 documents: own bucket, certificates/ prefix only.
+        # PutObject is what the presigned URL exercises (signed with
+        # this role); GetObject is required by HeadObject for landed-
+        # file verification; DeleteObject removes rejected uploads.
+        # No ListBucket and nothing outside the prefix.
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+                - s3:DeleteObject
+              Resource: !Sub '${DocumentsBucket.Arn}/certificates/*'
       Events:
         CreateCertificate:
           Type: HttpApi
@@ -129,6 +192,18 @@ Resources:
             ApiId: !Ref CertificatesApi
             Method: POST
             Path: /certificates/{certificateId}/retire
+        CreateDocumentUpload:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref CertificatesApi
+            Method: POST
+            Path: /certificates/{certificateId}/document-uploads
+        VerifyDocumentUpload:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref CertificatesApi
+            Method: POST
+            Path: /certificates/{certificateId}/document-uploads/{uploadId}/verify
 
 Outputs:
   ApiUrl:
@@ -137,3 +212,6 @@ Outputs:
   TableName:
     Description: DynamoDB table holding certificate records
     Value: !Ref CertificatesTable
+  DocumentsBucketName:
+    Description: Private bucket holding verified certificate documents
+    Value: !Ref DocumentsBucket
