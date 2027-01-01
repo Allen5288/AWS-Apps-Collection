@@ -195,10 +195,10 @@ The expensive strata failures are quiet ones: a burst pipe filed as "low" becaus
 
 ### 06 - Certificate Expiry API
 
-**Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon DynamoDB, Amazon S3
-**Architecture**: A small trade firm records every licence, insurance policy, vehicle rego and safety certificate it must keep current; Lambda stores each one exactly once in DynamoDB, reads the register back soonest-expiry first with a derived action-required flag, and puts the paper itself on file in a private S3 bucket via presigned upload slots
+**Technology Stack**: AWS SAM, API Gateway (HTTP API), AWS Lambda (Node.js 20, arm64), Amazon DynamoDB, Amazon S3, Amazon SNS, Amazon EventBridge, Amazon CloudWatch
+**Architecture**: A small trade firm records every licence, insurance policy, vehicle rego and safety certificate it must keep current; Lambda stores each one exactly once in DynamoDB, reads the register back soonest-expiry first with a derived action-required flag, puts the paper itself on file in a private S3 bucket via presigned upload slots, and a scheduled daily check publishes only newly action-required and newly expired certificates to SNS
 
-The failure this case targets is quiet: a licence or insurance policy lapses and nobody notices until a client, insurer or site inspector asks, by which time renewing takes weeks the firm does not have. **Day 3 of 5 — register, renewal supersede and retire, document upload slots, not deployed.**
+The failure this case targets is quiet: a licence or insurance policy lapses and nobody notices until a client, insurer or site inspector asks, by which time renewing takes weeks the firm does not have. **Day 4 of 5 — register, renewal supersede and retire, document upload slots, scheduled warnings and alarms, not deployed.**
 
 **Key Features**:
 
@@ -209,15 +209,19 @@ The failure this case targets is quiet: a licence or insurance policy lapses and
 - Validation reports every field error at once, unknown fields are dropped, dates must be real calendar dates, and an expiry more than 10 years out is treated as a typo; already-expired certificates can still be recorded, because that is how a lapse gets noticed
 - Renewal supersede + retire (Day 2): `POST /certificates/{certificateId}/renew` writes the new record and its guard, marks the old record superseded and removes the old guard in one conditional DynamoDB transaction (all four writes land or none do); `POST /certificates/{certificateId}/retire` stops tracking a holder who has left. History is kept and readable, the list is active-only by default (`status=all` for audit), and superseded/retired records never warn again
 - Document upload slots (Day 3): declare file name, type, exact size and optional SHA-256, get a 15-minute presigned PUT into a private S3 bucket (all public-access blocks on, TLS-only policy, server-generated keys), upload straight to S3, then verify — the landed object is headed and held to the declaration before the paper counts as on file; mismatches are rejected with every reason listed and the bytes deleted, a rejected replacement never erases good paper already on file, and slot creation is idempotent with a caller key
-- Least-privilege function policy (own table only, no Scan; Update/Delete added Day 2 for the transactional lifecycle writes, deletes restricted to duplicate guards by the code; S3 scoped to the `certificates/` prefix of its own bucket, no ListBucket), shared-secret header auth as a `NoEcho` parameter, API throttling, 14-day access logs with no request body
-- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (62 tests)
+- Scheduled daily warning check (Day 4): a second Lambda on an EventBridge schedule publishes only newly action-required and newly expired certificates to SNS — each record warns at most twice in its life via send-once DynamoDB claims, quiet days send nothing, a failed publish releases its claims for tomorrow's retry, and "today" is the Sydney date, not the UTC schedule date. CloudWatch alarms (API 5xx, both functions' errors) publish to a separate alarm topic
+- Least-privilege function policies (own table only, no Scan; Update/Delete added Day 2 for the transactional lifecycle writes, deletes restricted to duplicate guards by the code; S3 scoped to the `certificates/` prefix of its own bucket, no ListBucket; the warning function gets Query/claim/release plus publish to its own topic and never holds the shared secret or bucket name), shared-secret header auth as a `NoEcho` parameter, API throttling, 14-day access logs with no request body
+- No dependencies: the AWS SDK v3 bundled with the Lambda runtime is required lazily, so tests run offline with `node --test` (84 tests)
 
 **AWS Services Used**:
 
 - API Gateway (HTTP API)
 - AWS Lambda (Compute)
-- Amazon DynamoDB (Certificate records, duplicate guards, upload slots)
+- Amazon DynamoDB (Certificate records, duplicate guards, upload slots, warning claims)
 - Amazon S3 (Private certificate documents bucket, presigned uploads)
+- Amazon SNS (Daily warning topic, separate alarm topic)
+- Amazon EventBridge (Daily warning-check schedule)
+- Amazon CloudWatch (API 5xx and function-error alarms)
 
 [📖 View Project Details](./06%20-%20CertificateExpiryApi/README.md)
 

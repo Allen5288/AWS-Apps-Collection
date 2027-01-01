@@ -86,3 +86,53 @@ test('document upload routes are wired and bucket reaches the function', () => {
   );
   assert.match(template, /DOCUMENT_BUCKET: !Ref DocumentsBucket/);
 });
+
+test('daily warning check is scheduled, concurrency 1, Sydney-dated', () => {
+  assert.match(template, /WarningFunction:/);
+  assert.match(template, /Handler: handler\.warningHandler/);
+  assert.match(template, /Type: Schedule/);
+  assert.match(template, /Schedule: cron\(0 21 \* \* \? \*\)/);
+  assert.match(template, /ReservedConcurrentExecutions: 1/);
+  assert.match(template, /WarningTimeZone:/);
+  assert.match(template, /Default: Australia\/Sydney/);
+  assert.match(template, /WARNING_TIME_ZONE: !Ref WarningTimeZone/);
+  assert.match(template, /WARNING_BUSINESS_IDS: !Ref WarningBusinessIds/);
+});
+
+test('warning function never holds the secret or the documents bucket', () => {
+  // Both variables exist exactly once in the template: on the API
+  // function. Globals carry no environment, so the scheduled check
+  // cannot inherit either.
+  assert.equal(template.match(/CERTIFICATE_SECRET/g).length, 1);
+  assert.equal(template.match(/DOCUMENT_BUCKET/g).length, 1);
+  assert.match(template, /WARNING_TOPIC_ARN: !Ref WarningTopic/);
+});
+
+test('warning IAM is query, claim, release and publish to its own topic', () => {
+  assert.match(template, /Sid: OwnTableWarningClaimsOnly/);
+  assert.match(template, /Sid: OwnWarningTopicOnly/);
+  assert.match(template, /sns:Publish/);
+  assert.doesNotMatch(template, /dynamodb:Scan/);
+});
+
+test('warning and alarm topics are separate, email optional', () => {
+  assert.match(template, /WarningTopic:/);
+  assert.match(template, /AlarmTopic:/);
+  assert.match(template, /Type: AWS::SNS::Topic/);
+  assert.match(template, /HasWarningEmail/);
+  assert.match(template, /Condition: HasWarningEmail/);
+  assert.match(template, /Protocol: email/);
+  // CloudWatch must be allowed to publish to the alarm topic.
+  assert.match(template, /cloudwatch\.amazonaws\.com/);
+});
+
+test('alarms cover API 5xx and both functions, missing data is quiet', () => {
+  assert.match(template, /Api5xxAlarm:/);
+  assert.match(template, /CertificatesFunctionErrorsAlarm:/);
+  assert.match(template, /WarningFunctionErrorsAlarm:/);
+  assert.equal(
+    template.match(/Type: AWS::CloudWatch::Alarm/g).length,
+    3,
+  );
+  assert.equal(template.match(/TreatMissingData: notBreaching/g).length, 3);
+});

@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Certificate Expiry API (Day 3 of 5): a small trade firm records the
+  Certificate Expiry API (Day 4 of 5): a small trade firm records the
   licences, insurance, vehicle rego and safety certificates it must
   keep current, and reads them back soonest-expiry first with a derived
   bucket (expired / due-7 / due-30 / due-90 / current) and an
@@ -12,7 +12,11 @@ Description: >
   for a holder who has left, with history kept. Day 3 adds document
   upload slots: a short-lived presigned PUT into a private S3 bucket,
   bound to the exact declared type, size and optional SHA-256, with
-  landed-file verification before the paper counts as on file.
+  landed-file verification before the paper counts as on file. Day 4
+  adds the scheduled daily warning check: a second function publishes
+  only newly action-required and newly expired certificates to SNS
+  (quiet days send nothing), with CloudWatch alarms on API 5xx and
+  both functions' errors publishing to a separate alarm topic.
   Not deployed.
 
 Parameters:
@@ -24,6 +28,36 @@ Parameters:
       Shared secret callers send as the x-certificate-secret header
       (HTTP APIs do not support API keys). Passed at deploy time, never
       committed.
+  WarningNotificationEmail:
+    Type: String
+    Default: ''
+    Description: >
+      Optional email subscribed to both the warning topic (daily
+      certificate warnings) and the alarm topic. Empty means the
+      topics exist with no subscriber — warnings publish to nobody,
+      which is a deploy-time choice, not a code path. SNS emails a
+      confirmation link that must be accepted before anything is
+      delivered.
+  WarningBusinessIds:
+    Type: String
+    Default: ''
+    Description: >
+      Comma-separated business ids the daily warning check covers.
+      The check queries each business's partition; there is no Scan
+      to discover businesses, so a new business joins the warnings by
+      adding it here. Empty makes the check fail loudly (and alarm)
+      rather than silently warn nobody.
+  WarningTimeZone:
+    Type: String
+    Default: Australia/Sydney
+    Description: >
+      Timezone whose calendar date the daily check warns for. The
+      schedule fires at 21:00 UTC (08:00 Sydney in daylight saving,
+      07:00 in winter), which is already tomorrow in Sydney, so
+      "today" is derived in this timezone, never from the UTC date.
+
+Conditions:
+  HasWarningEmail: !Not [!Equals [!Ref WarningNotificationEmail, '']]
 
 Globals:
   Function:
@@ -32,11 +66,9 @@ Globals:
       - arm64
     MemorySize: 256
     Timeout: 10
-    Environment:
-      Variables:
-        TABLE_NAME: !Ref CertificatesTable
-        DOCUMENT_BUCKET: !Ref DocumentsBucket
-        CERTIFICATE_SECRET: !Ref CertificateSecret
+    # No Environment here on purpose: the API function and the Day 4
+    # warning function get different variables. The warning function
+    # must never hold the shared secret or the documents bucket name.
 
 Resources:
   CertificatesTable:
@@ -57,6 +89,7 @@ Resources:
       # sk = CERT#<certificateId>  |  DUP#<fingerprint> (duplicate guard)
       #    |  UPLOAD#<certificateId>#<uploadId> (document upload slot)
       #    |  UPLKEY#<hash> (upload idempotency guard)
+      #    |  WARN#<certificateId>#<stage> (Day 4 warning claim)
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       SSESpecification:
@@ -133,6 +166,11 @@ Resources:
     Properties:
       CodeUri: src/
       Handler: handler.handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref CertificatesTable
+          DOCUMENT_BUCKET: !Ref DocumentsBucket
+          CERTIFICATE_SECRET: !Ref CertificateSecret
       Policies:
         # Least privilege: own table only, no Scan. UpdateItem and
         # DeleteItem arrived on Day 2 for the transactional renewal /
@@ -205,6 +243,163 @@ Resources:
             Method: POST
             Path: /certificates/{certificateId}/document-uploads/{uploadId}/verify
 
+  # Day 4 warnings: newly action-required and newly expired
+  # certificates, one message per business per day, nothing on quiet
+  # days.
+  WarningTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Certificate expiry warnings
+
+  WarningTopicEmail:
+    Type: AWS::SNS::Subscription
+    Condition: HasWarningEmail
+    Properties:
+      TopicArn: !Ref WarningTopic
+      Protocol: email
+      Endpoint: !Ref WarningNotificationEmail
+
+  # Alarms get their own topic so an API outage does not arrive
+  # dressed as a certificate warning.
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Certificate expiry alarms
+
+  AlarmTopicEmail:
+    Type: AWS::SNS::Subscription
+    Condition: HasWarningEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref WarningNotificationEmail
+
+  # CloudWatch publishes alarm state changes as the cloudwatch service
+  # principal; without this the alarms fire into a topic that refuses
+  # them. Scoped to this account's alarms.
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref AlarmTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # Daily warning check (Day 4): a second, small function on a
+  # schedule. It only queries its own table, writes/releases warning
+  # claims there, and publishes to the warning topic; it never sees
+  # the shared secret or the documents bucket. 21:00 UTC is 08:00 in
+  # Sydney during daylight saving and 07:00 in winter — EventBridge
+  # rules run on UTC, and the handler derives "today" in
+  # WarningTimeZone so the UTC date never makes warnings a day late.
+  # Concurrency 1: two checks at once could both claim different
+  # warnings and split one day's message; the claims would still
+  # prevent duplicates, but one run is the design.
+  WarningFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: handler.warningHandler
+      ReservedConcurrentExecutions: 1
+      Timeout: 60
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref CertificatesTable
+          WARNING_TOPIC_ARN: !Ref WarningTopic
+          WARNING_BUSINESS_IDS: !Ref WarningBusinessIds
+          WARNING_TIME_ZONE: !Ref WarningTimeZone
+      Events:
+        DailyWarningCheck:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 21 * * ? *)
+            Description: Daily certificate expiry warning check
+            Enabled: true
+      Policies:
+        - Statement:
+            - Sid: OwnTableWarningClaimsOnly
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt CertificatesTable.Arn
+            - Sid: OwnWarningTopicOnly
+              Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref WarningTopic
+
+  # One API 5xx in five minutes pages the alarm topic: this API's
+  # legitimate traffic is one firm's office staff, so a 5xx is never
+  # background noise at this scale. Missing data is not breaching —
+  # a quiet night is not an outage.
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Certificate API returning 5xx responses
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref CertificatesApi
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopic
+
+  CertificatesFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Certificate API function errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref CertificatesFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopic
+
+  # The warning check failing silently is the failure mode Day 4
+  # exists to prevent, so it gets an error alarm of its own.
+  WarningFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Certificate daily warning check errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref WarningFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopic
+
 Outputs:
   ApiUrl:
     Description: HTTP API base URL
@@ -215,3 +410,9 @@ Outputs:
   DocumentsBucketName:
     Description: Private bucket holding verified certificate documents
     Value: !Ref DocumentsBucket
+  WarningTopicArn:
+    Description: SNS topic for daily certificate expiry warnings
+    Value: !Ref WarningTopic
+  AlarmTopicArn:
+    Description: SNS topic for CloudWatch alarm notifications
+    Value: !Ref AlarmTopic

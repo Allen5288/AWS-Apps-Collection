@@ -1,8 +1,9 @@
 'use strict';
 
 // HTTP handler: record / list / get certificates (Day 1), the
-// renewal and retire workflow (Day 2), and document upload slots
-// with landed-file verification (Day 3).
+// renewal and retire workflow (Day 2), document upload slots
+// with landed-file verification (Day 3), and the scheduled daily
+// warning check (Day 4, warningHandler below).
 // All rules live in certificates.js (pure, tested offline). This file
 // owns HTTP shape, the shared-secret check, and DynamoDB access behind
 // a small store interface so tests can inject an in-memory fake — the
@@ -29,6 +30,11 @@ const {
   toPublicUpload,
   UPLOAD_SLOT_TTL_SECONDS,
 } = require('./uploads');
+const {
+  warningCandidates,
+  dateOnlyInTimeZone,
+  buildWarningMessage,
+} = require('./warnings');
 
 function json(statusCode, payload) {
   return {
@@ -97,7 +103,14 @@ function decodeCursor(cursor) {
 //     -> { rejected: true } | { rejected: false, currentStatus }
 //   expireUploadSlot({ slot, timestamp })
 //     -> { expired: true } | { expired: false, currentStatus }
+//   claimWarning({ businessId, certificateId, stage, timestamp })
+//     -> { claimed: true } | { claimed: false }   (Day 4 send-once)
+//   releaseWarningClaim({ businessId, certificateId, stage, timestamp })
+//     -> { released: true } | { released: false } (publish rollback)
 //
+// Notifier interface (real SNS implementation below, fake in tests):
+//   publish({ subject, message, attributes }) -> { messageId }
+
 // Documents interface (real S3 implementation below, fake in tests):
 //   createPresignedPut({ objectKey, contentType, sizeBytes, sha256,
 //                        expiresInSeconds }) -> url
@@ -115,6 +128,8 @@ function decodeCursor(cursor) {
 //       sk = UPLOAD#<certificateId>#<uploadId>  one upload slot
 //       sk = UPLKEY#<sha256(certificateId|idempotencyKey)>
 //                                  idempotency guard for slot creation
+//       sk = WARN#<certificateId>#<stage>  Day 4 warning claim, one per
+//                                  stage (action-required | expired)
 // Record + guard are written in one conditional transaction, so the
 // same policy recorded twice is a 409 decided by DynamoDB, not timing.
 // Day 2 keeps that shape: a renewal writes the new record + its guard,
@@ -595,6 +610,8 @@ function createDynamoStore(tableName) {
     TransactWriteCommand,
     GetCommand,
     QueryCommand,
+    PutCommand,
+    DeleteCommand,
   } = require('@aws-sdk/lib-dynamodb');
   // Update/Delete are only used inside TransactWriteCommand below, but
   // DynamoDB still authorises them as dynamodb:UpdateItem /
@@ -990,6 +1007,58 @@ function createDynamoStore(tableName) {
         resultKey: 'expired',
       });
     },
+
+    // Day 4 send-once claim: the first check to write the WARN# item
+    // owns that stage's warning for that record; every later check
+    // finds it taken and stays quiet. The claim is written before
+    // publishing and released if publishing fails (see
+    // createWarningHandler), so a failed publish is retried tomorrow
+    // rather than swallowed.
+    async claimWarning({ businessId, certificateId, stage, timestamp }) {
+      try {
+        await doc.send(
+          new PutCommand({
+            TableName: tableName,
+            Item: {
+              pk: `BUSINESS#${businessId}`,
+              sk: `WARN#${certificateId}#${stage}`,
+              businessId,
+              certificateId,
+              stage,
+              claimedAt: timestamp,
+            },
+            ConditionExpression: 'attribute_not_exists(pk)',
+          }),
+        );
+        return { claimed: true };
+      } catch (err) {
+        if (err.name !== 'ConditionalCheckFailedException') throw err;
+        return { claimed: false };
+      }
+    },
+
+    // Roll back a claim after a failed publish. The claimedAt
+    // condition means only the run that took the claim can release
+    // it; a claim from another run is never deleted here.
+    async releaseWarningClaim({ businessId, certificateId, stage, timestamp }) {
+      try {
+        await doc.send(
+          new DeleteCommand({
+            TableName: tableName,
+            Key: {
+              pk: `BUSINESS#${businessId}`,
+              sk: `WARN#${certificateId}#${stage}`,
+            },
+            ConditionExpression: 'claimedAt = :timestamp',
+            ExpressionAttributeValues: { ':timestamp': timestamp },
+          }),
+        );
+        return { released: true };
+      } catch (err) {
+        if (err.name !== 'ConditionalCheckFailedException') throw err;
+        return { released: false };
+      }
+    },
   };
 
   async function settleSlot(store, slot, { status, timestamp, extra, values, resultKey }) {
@@ -1100,6 +1169,160 @@ function createS3Documents(bucketName) {
   };
 }
 
+// --- Day 4: scheduled daily warning check ---------------------------
+//
+// Invoked on a schedule (template.yaml), not over HTTP, by a second
+// function that never sees the shared secret or the documents bucket.
+// For each configured business it pages the register (Query per
+// business — still no Scan), works out which active records have
+// newly entered their warning window or newly expired, claims each
+// such warning exactly once, and publishes one SNS message per
+// business. A quiet day publishes nothing.
+//
+// Claim before publish, release on failure: if claiming or
+// publishing throws, every claim taken for that business is released
+// and the error is rethrown, so tomorrow's check retries the same
+// warnings and the function's error alarm fires today. The one
+// window this cannot close is a crash between claim and publish
+// (that stage's warning is lost, though an action-required loss
+// still gets its expired warning later) and a publish whose outcome
+// is unknown (released claims may warn again tomorrow — a duplicate
+// is better than silence about lapsed insurance).
+// Misconfiguration throws rather than returning quietly, for the same
+// reason: a warning check that silently never runs is the failure
+// this case exists to prevent.
+function createWarningHandler({ store, notifier, businessIds, timeZone, now }) {
+  const clock = now || (() => new Date().toISOString());
+  const zone = timeZone || 'Australia/Sydney';
+  const businesses = [...new Set(
+    (Array.isArray(businessIds)
+      ? businessIds
+      : String(businessIds || '').split(','))
+      .map((id) => String(id).trim())
+      .filter(Boolean),
+  )];
+
+  async function warnBusiness(businessId, asOf, timestamp) {
+    const items = [];
+    let cursorKey = null;
+    do {
+      const page = await store.listCertificates(businessId, {
+        limit: 100,
+        cursorKey,
+      });
+      items.push(...page.items);
+      cursorKey = page.lastKey;
+    } while (cursorKey);
+
+    const claimed = [];
+    try {
+      for (const candidate of warningCandidates(items, asOf)) {
+        const result = await store.claimWarning({
+          businessId,
+          certificateId: candidate.item.certificateId,
+          stage: candidate.stage,
+          timestamp,
+        });
+        if (result.claimed) claimed.push(candidate);
+      }
+      const message = buildWarningMessage(claimed, { businessId, asOf });
+      if (!message) {
+        return { businessId, sent: false, count: 0, expiredCount: 0, actionRequiredCount: 0 };
+      }
+      const sent = await notifier.publish(message);
+      return {
+        businessId,
+        sent: true,
+        count: message.count,
+        expiredCount: message.expiredCount,
+        actionRequiredCount: message.actionRequiredCount,
+        ...(sent && sent.messageId ? { messageId: sent.messageId } : {}),
+      };
+    } catch (err) {
+      // Release every claim this run took for this business so the
+      // warnings are retried, then surface the failure. A release
+      // that itself fails is logged, not hidden: that claim stays
+      // taken and its warning will not retry, which the alarm and
+      // this log line are the evidence for.
+      for (const candidate of claimed) {
+        try {
+          await store.releaseWarningClaim({
+            businessId,
+            certificateId: candidate.item.certificateId,
+            stage: candidate.stage,
+            timestamp,
+          });
+        } catch (releaseErr) {
+          console.error(
+            'warning claim release failed',
+            candidate.item.certificateId,
+            candidate.stage,
+            releaseErr && releaseErr.name,
+          );
+        }
+      }
+      throw err;
+    }
+  }
+
+  return async function warningHandler() {
+    if (!notifier) throw new Error('warning topic is not configured');
+    if (businesses.length === 0) {
+      throw new Error('no warning business ids are configured');
+    }
+    const timestamp = clock();
+    // "Today" in the firm's timezone, not UTC: the 21:00 UTC
+    // schedule is tomorrow morning in Sydney.
+    const asOf = dateOnlyInTimeZone(timestamp, zone);
+    const results = [];
+    for (const businessId of businesses) {
+      results.push(await warnBusiness(businessId, asOf, timestamp));
+    }
+    return {
+      asOf,
+      sent: results.filter((r) => r.sent).length,
+      count: results.reduce((sum, r) => sum + r.count, 0),
+      businesses: results,
+    };
+  };
+}
+
+// Real notifier. Same lazy-require pattern as the other stores: the
+// SDK v3 SNS client is bundled with the Lambda runtime, so tests
+// inject a fake and never touch AWS. Returns null without a topic ARN
+// so the warning handler can fail loudly on misconfiguration.
+function createSnsNotifier(topicArn) {
+  if (!topicArn) return null;
+  let sns;
+  let client;
+  function load() {
+    if (!sns) {
+      sns = require('@aws-sdk/client-sns');
+      client = new sns.SNSClient({});
+    }
+    return { sns, client };
+  }
+  return {
+    async publish({ subject, message, attributes }) {
+      const sdk = load();
+      const result = await sdk.client.send(
+        new sdk.sns.PublishCommand({
+          TopicArn: topicArn,
+          Subject: subject,
+          Message: message,
+          MessageAttributes: Object.fromEntries(
+            Object.entries(attributes || {}).map(([name, value]) => [
+              name,
+              { DataType: 'String', StringValue: String(value) },
+            ]),
+          ),
+        }),
+      );
+      return { messageId: result.MessageId };
+    },
+  };
+}
+
 let cachedHandler = null;
 
 async function lambdaHandler(event) {
@@ -1115,9 +1338,26 @@ async function lambdaHandler(event) {
   return cachedHandler(event);
 }
 
+let cachedWarningHandler = null;
+
+async function lambdaWarningHandler() {
+  if (!cachedWarningHandler) {
+    cachedWarningHandler = createWarningHandler({
+      store: createDynamoStore(process.env.TABLE_NAME),
+      notifier: createSnsNotifier(process.env.WARNING_TOPIC_ARN),
+      businessIds: process.env.WARNING_BUSINESS_IDS,
+      timeZone: process.env.WARNING_TIME_ZONE,
+    });
+  }
+  return cachedWarningHandler();
+}
+
 module.exports = {
   createHandler,
+  createWarningHandler,
   createDynamoStore,
   createS3Documents,
+  createSnsNotifier,
   handler: lambdaHandler,
+  warningHandler: lambdaWarningHandler,
 };
