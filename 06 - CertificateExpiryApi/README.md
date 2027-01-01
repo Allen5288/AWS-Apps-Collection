@@ -1,6 +1,6 @@
 # 06 - Certificate Expiry API
 
-**Day 3 of 5 — case in progress, not deployed.**
+**Day 4 of 5 — case in progress, not deployed.**
 
 A small trade firm (electrical, plumbing, building) runs on paper it
 rarely looks at: each worker's trade licence, public liability
@@ -204,14 +204,92 @@ contracts (conditions checked before any write); the template also
 passes a local YAML parse. Not deployed, no `sam validate` against
 an account.
 
+## 2027-01-02 — Day 4: scheduled daily warning check, SNS and alarms
+
+Until today the register only warned people who opened it. Day 4
+makes it speak first, but only when something changed:
+
+- A second Lambda (`handler.warningHandler`) runs daily on an
+  EventBridge schedule (`cron(0 21 * * ? *)` — 08:00 Sydney in
+  daylight saving, 07:00 in winter). It pages each configured
+  business's register (Query per business, still no Scan; the
+  `WarningBusinessIds` parameter lists who is covered) and works
+  out which **active** records have newly entered their warning
+  window or newly expired. Superseded and retired records never
+  warn. "Today" is the calendar date in `WarningTimeZone` (default
+  `Australia/Sydney`), not the UTC date — at 21:00 UTC it is
+  already tomorrow morning in Sydney, and deriving today from UTC
+  would warn a day late, every day.
+- Each record warns **at most twice in its life**: once when it
+  enters its warning window (`leadDays` — 60 days for insurance and
+  licences, 14 for rego), and once when it expires. A record first
+  seen already expired warns once, as expired only; a stale "due
+  soon" for lapsed paper helps nobody. Send-once is a claim item
+  (`WARN#<certificateId>#<stage>`) written conditionally in the same
+  table: the first check to claim a stage owns that warning, every
+  later check finds it taken and stays quiet. Warning daily for 60
+  days would train the firm to ignore the channel; the register
+  list remains the standing work queue between warnings.
+- One SNS message per business per day, expired items first, then
+  newly action-required, soonest expiry first, capped at 50 lines
+  with the overflow named and the counts exact. **A quiet day sends
+  nothing at all.** Lines carry holder, type, expiry date, days
+  remaining/overdue, whether the document is on file, and the
+  certificate id — never the certificate number, because inboxes
+  are forwarded, searched and kept. Message attributes
+  (`kind`, `businessId`, `expiredCount`, `actionRequiredCount`) let
+  subscriptions filter without parsing the text.
+- Failure handling favours retry over silence. Claims are taken
+  before publishing; if claiming or publishing throws, every claim
+  taken for that business is released (only the run that took a
+  claim can release it — the delete is conditioned on its claim
+  timestamp) and the error is rethrown, so tomorrow's check retries
+  the same warnings and the error alarm fires today. One business
+  failing does not unsend another business's message. Empty
+  `WarningBusinessIds` or a missing topic also throws rather than
+  returning quietly: a warning check that silently never runs is
+  the failure this case exists to prevent.
+- The warning function is deliberately narrow: Query / PutItem /
+  DeleteItem on its own table (list, claim, release) and
+  `sns:Publish` on the warning topic only, reserved concurrency 1,
+  60-second timeout. It never holds the shared secret or the
+  documents bucket name — the template's `Globals` no longer carry
+  environment variables, each function gets exactly its own, and a
+  template test counts the secret/bucket variables to keep it that
+  way. `DeleteItem` here deletes only warning claims, enforced by
+  the code as on Day 2.
+- Alarms publish to a **separate** alarm topic, so an outage does
+  not arrive dressed as a certificate warning: API `5xx`, API
+  function errors, and warning-check errors (the check failing
+  silently is what Day 4 exists to prevent), each one-in-five-
+  minutes with missing data treated as not breaching — a quiet
+  night is not an outage. The optional `WarningNotificationEmail`
+  parameter subscribes one email to both topics; empty means the
+  topics exist with no subscriber, and SNS's confirmation link must
+  be accepted before anything is delivered.
+
+Tests: 84/84 with `npm test` (22 new: stage boundaries including
+zero lead days, superseded/retired silence, Sydney-vs-UTC date in
+both daylight saving and winter, quiet-day no-message, expired-first
+message shape with no certificate number, line cap, warn-once across
+days, expired as the second and final warning, already-expired
+single warning, publish-failure claim release and retry, mid-claim
+failure release, per-business messages with partial failure, paging,
+misconfiguration throwing, and template schedule/IAM/topics/alarms).
+DynamoDB and SNS are exercised through in-memory fakes with the same
+contracts (conditional claim, timestamp-conditioned release); the
+template also passes a local YAML parse. Not deployed, no
+`sam validate` against an account.
+
 ## Layout
 
 | File | Purpose |
 |---|---|
 | `src/certificates.js` | Pure rules: types, lead-day defaults, date maths, buckets, validation (create / renewal / retire), fingerprint, sort |
 | `src/uploads.js` | Pure upload rules: declaration validation, content-type allowlist, server-generated object keys, landed-file comparison |
-| `src/handler.js` | HTTP shape, secret check, DynamoDB store and S3 documents behind seams (SDK required lazily); renewal/retire and upload verification as conditional transactions |
-| `template.yaml` | SAM: HTTP API + Lambda (Node.js 20, arm64) + DynamoDB on-demand + private S3 documents bucket |
+| `src/warnings.js` | Pure warning rules: warning stages, candidates, timezone date, message shape |
+| `src/handler.js` | HTTP shape, secret check, DynamoDB store, S3 documents and SNS notifier behind seams (SDK required lazily); renewal/retire and upload verification as conditional transactions; scheduled warning check with send-once claims |
+| `template.yaml` | SAM: HTTP API + two Lambdas (Node.js 20, arm64) + DynamoDB on-demand + private S3 documents bucket + SNS warning/alarm topics + EventBridge schedule + CloudWatch alarms |
 | `tests/` | `node --test` suites, no dependencies |
 
 ## Run the tests
@@ -220,18 +298,20 @@ an account.
 npm test
 ```
 
-No dependencies and no AWS account needed: the DynamoDB store and
-the S3 documents seam are exercised through in-memory fakes with the
-same contracts.
+No dependencies and no AWS account needed: the DynamoDB store, the
+S3 documents seam and the SNS notifier are exercised through
+in-memory fakes with the same contracts.
 
-## Honest limits (Day 3)
+## Honest limits (Day 4)
 
-- Not deployed. No live endpoint, no real API Gateway/DynamoDB/S3
-  calls, no `sam validate` against an account yet; the template has
+- Not deployed. No live endpoint, no real API
+  Gateway/DynamoDB/S3/SNS/EventBridge calls, no alarm has ever
+  fired, no `sam validate` against an account yet; the template has
   text-level checks and a local YAML parse only. In particular the
-  presigned-PUT header binding (exact content length and checksum)
-  and `HeadObject` checksum behaviour are modelled by the fakes, not
-  yet proven against real S3.
+  presigned-PUT header binding (exact content length and checksum),
+  `HeadObject` checksum behaviour, the schedule, the conditional
+  warning claim and the alarm metric shapes are modelled by the
+  fakes and template checks, not yet proven against real AWS.
 - Verification proves the landed bytes match the declaration, not
   that the document is genuine, legible or the right certificate —
   a same-size scan of the wrong licence with a matching declared
@@ -259,7 +339,25 @@ same contracts.
 - `DeleteItem` is granted on the whole table because IAM cannot scope
   it to duplicate-guard items; only the code restricts deletes to
   guards.
-- Nothing sends reminders yet. Warnings are Day 4.
+- Warnings are two per record, ever: entering the window, and
+  expiring. There is no escalation in between (no 7-day or 1-day
+  reminder) and none after expiry — if both warnings are ignored,
+  only the register list still shows the lapse. That is a deliberate
+  anti-spam choice, stated so it is not mistaken for coverage.
+- A crash between claiming a warning and publishing loses that
+  stage's warning (an action-required loss still gets its expired
+  warning later; an expired-stage loss does not retry). A publish
+  whose outcome is unknown releases its claims and may warn again
+  the next day. Exactly-once delivery to an inbox is not on offer;
+  this design chooses retry-and-possibly-duplicate over silence,
+  except in the crash window above.
+- The check only covers businesses listed in `WarningBusinessIds`
+  at deploy time. A business recorded through the API but never
+  added to that parameter gets no warnings, and nothing notices —
+  there is no Scan to discover it with.
+- Warnings publish to a topic, not to a person: with no
+  `WarningNotificationEmail` (or an unconfirmed subscription) they
+  are delivered to nobody, by deploy-time choice.
 
 ## Five-day plan
 
@@ -268,11 +366,11 @@ same contracts.
 - **Day 2:** renewal workflow — recording a renewal supersedes the
   old record in one transaction, plus retire for a holder who has
   left, with history kept.
-- **Day 3 (this commit):** certificate document upload slots
+- **Day 3:** certificate document upload slots
   (private S3, presigned PUT, landed-file verification) so the paper
   itself is on file.
-- **Day 4:** scheduled daily check (EventBridge) that publishes only
-  newly-action-required and expired items to SNS, plus CloudWatch
-  alarms — quiet days send nothing.
+- **Day 4 (this commit):** scheduled daily check (EventBridge) that
+  publishes only newly-action-required and expired items to SNS,
+  plus CloudWatch alarms — quiet days send nothing.
 - **Day 5:** operations runbook, retention, cost model on labelled
   assumptions, guarded cleanup, case close.

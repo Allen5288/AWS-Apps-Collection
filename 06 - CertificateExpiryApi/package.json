@@ -1,13 +1,13 @@
 {
   "name": "06-certificate-expiry-api",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
-  "description": "Certificate expiry API (API Gateway HTTP API + Lambda + DynamoDB + private S3, SAM). Day 3 of 5: a small trade firm records licences, insurance, vehicle rego and safety certificates; reads derive days-until-expiry, a bucket and an action-required flag from each type's warning window, duplicate records are a 409, a renewal supersedes the old record in one transaction, retiring keeps history, and the paper itself goes on file via presigned upload slots with landed-file verification. Not deployed.",
+  "description": "Certificate expiry API (API Gateway HTTP API + Lambda + DynamoDB + private S3 + SNS, SAM). Day 4 of 5: a small trade firm records licences, insurance, vehicle rego and safety certificates; reads derive days-until-expiry, a bucket and an action-required flag from each type's warning window, duplicate records are a 409, a renewal supersedes the old record in one transaction, retiring keeps history, the paper itself goes on file via presigned upload slots with landed-file verification, and a scheduled daily check publishes only newly action-required and newly expired certificates to SNS (quiet days send nothing) with CloudWatch alarms on API 5xx and both functions' errors. Not deployed.",
   "license": "ISC",
   "engines": {
     "node": ">=18"
   },
   "scripts": {
-    "test": "node --test tests/certificates.test.js tests/uploads.test.js tests/handler.test.js tests/template.test.js"
+    "test": "node --test tests/certificates.test.js tests/uploads.test.js tests/warnings.test.js tests/handler.test.js tests/template.test.js"
   }
 }
